@@ -1,0 +1,6 @@
+bin/pcausal
+bin/pcausal_gpu
+bin/pcausal_asan
+*.tmp
+__pycache__/
+*.pyc
