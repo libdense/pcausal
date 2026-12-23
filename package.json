@@ -1,6 +1,6 @@
 {
   "name": "pcausal",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Pure-Softspace Exact Bijective Counterfactual (do-Calculus) Multiverse Engine in <= 16 KiB L1d RAM and freestanding 0-import wasm32-simd128",
   "type": "module",
   "private": true,

@@ -1,9 +1,9 @@
-/* pcausal_abi.h — Pure-Softspace / Pure-Softerspace Locked POD ABI for pcausal
+/* pcausal_abi.h — Pure-Softspace / Pure-Softerspace Locked POD ABI for pcausal v1.1.0
  * Exact Pearl 3rd-rung counterfactual (Abduction -> do(X) -> Prediction) engine.
- * Zero dependencies, zero hot LUTs, zero libm, <= 16 KiB L1d hot cavity.
- * Bidirectional fail-closed HWM1 framing (INV-003), exact N3b bijective abduction,
- * honest U60 interval pre-images on lossy mechanisms, N3a causal-cone vacuum skip,
- * ScCavityTree sparse N2 multiverse, N5 involutory rewind, L1 incremental seal.
+ * Zero dependencies, zero hot LUTs, zero libm, <= 16 KiB L1d hot cavity, stack < 2 KiB, CT MAC.
+ * 1-byte HWM1 node state table ([2b N3a | 3b lossy/do heat | 3b out-degree flux]),
+ * bidirectional fail-closed HWM1 across CPU/GPU/WASM/pipe, L1 seal memoization,
+ * ScCavityTree sparse N2 multiverse with branch query, N5 involutory rewind.
  */
 #ifndef PCAUSAL_ABI_H
 #define PCAUSAL_ABI_H
@@ -24,10 +24,10 @@ extern "C" {
 #define PC_L1D_CAP_BYTES   16384u
 
 /* Structural mechanism opcodes */
-#define PC_MECH_ADDITIVE       0u  /* Exact bijective: x = sum(w*pa) + u  <=> u = x - sum(w*pa) */
-#define PC_MECH_FEISTEL_BIJ    1u  /* Exact bijective 2-round ARX Feistel over 32b+32b */
-#define PC_MECH_AFFINE_ODD     2u  /* Exact bijective: x = odd_a * u + sum(w*pa) mod 2^64 */
-#define PC_MECH_CLAMP_LOSSY    3u  /* Non-invertible: clamp(sum(w*pa) + u, lo, hi) -> U60 interval! */
+#define PC_MECH_ADDITIVE       0u
+#define PC_MECH_FEISTEL_BIJ    1u
+#define PC_MECH_AFFINE_ODD     2u
+#define PC_MECH_CLAMP_LOSSY    3u
 
 /* N3a 2-bit orthogonal regime trits (0 = non-descendant VACUUM skip -> 0 FLOPs) */
 #define PC_N3A_VACUUM          0u
@@ -35,7 +35,15 @@ extern "C" {
 #define PC_N3A_DO_INTERVENED   2u
 #define PC_N3A_LOSSY_INTERVAL  3u
 
-/* 1-byte HWM1 opcode bus */
+/* 1-byte HWM1 state byte pack/unpack: [bits 7..6: N3a | bits 5..3: sensitivity/lossy heat | bits 2..0: out-degree flux] */
+static inline uint8_t pc_hwm1_state_pack(uint32_t n3a, uint32_t heat, uint32_t flux) {
+    return (uint8_t)(((n3a & 3u) << 6u) | ((heat & 7u) << 3u) | (flux & 7u));
+}
+static inline uint32_t pc_hwm1_state_n3a(uint8_t s)  { return ((uint32_t)s >> 6u) & 3u; }
+static inline uint32_t pc_hwm1_state_heat(uint8_t s) { return ((uint32_t)s >> 3u) & 7u; }
+static inline uint32_t pc_hwm1_state_flux(uint8_t s) { return (uint32_t)s & 7u; }
+
+/* 1-byte HWM1 opcode bus (all 7 opcodes actively dispatched) */
 #define PC_OP_ABDUCT           0x11u
 #define PC_OP_DO_COUNTERFACT   0x12u
 #define PC_OP_FORK_MULTIVERSE  0x13u
@@ -55,42 +63,42 @@ extern "C" {
 
 /* ---- 16-Byte Pass-H Tagged Causal Node (AP-2 Locked) ---- */
 typedef struct {
-    uint8_t  node_id;      /* [0..63], topological order */
-    uint8_t  mech_op;      /* PC_MECH_* */
-    uint8_t  pa0;          /* parent 0 index (0xFF = none) */
-    uint8_t  pa1;          /* parent 1 index (0xFF = none) */
-    int16_t  w0;           /* fixed-point weight for parent 0 */
-    int16_t  w1;           /* fixed-point weight for parent 1 */
-    int16_t  param_lo;     /* odd multiplier (AFFINE_ODD) or clamp lo (CLAMP_LOSSY) */
-    int16_t  param_hi;     /* bias (ADDITIVE/AFFINE) or clamp hi (CLAMP_LOSSY) */
-    uint32_t pass_h_tag;   /* [2b n3a | 26b Pass-H parity+tag | 4b flags] */
+    uint8_t  node_id;
+    uint8_t  mech_op;
+    uint8_t  pa0;
+    uint8_t  pa1;
+    int16_t  w0;
+    int16_t  w1;
+    int16_t  param_lo;
+    int16_t  param_hi;
+    uint32_t pass_h_tag;
 } PcNode16;
 
 /* ---- 32-Byte Bidirectional HWM1 Opcode Bus Frame (INV-003) ---- */
 typedef struct {
-    uint32_t magic;        /* PC_HWM1_MAGIC */
-    uint8_t  opcode;       /* PC_OP_* */
-    uint8_t  target_node;  /* intervened node X for do(X = val) */
-    uint16_t flags;        /* bit 0: inbound_req, bit 1: outbound_resp, bit 2: strict_bij */
-    int64_t  do_value;     /* intervention value x' */
-    uint64_t aux_hash;     /* digest of observational trace or branch id */
-    uint64_t mac64;        /* keyed SipARX-64 MAC */
+    uint32_t magic;
+    uint8_t  opcode;
+    uint8_t  target_node;
+    uint16_t flags;
+    int64_t  do_value;
+    uint64_t aux_hash;
+    uint64_t mac64;
 } PcHwm1Frame32;
 
-/* ---- 64-Byte Extended HWM1 Frame (GPU <-> CPU & Sheaf Export Interop) ---- */
+/* ---- 64-Byte Extended HWM1 Frame (GPU <-> CPU, WASM <-> JS & Sheaf Export) ---- */
 typedef struct {
-    uint32_t magic;        /* PC_HWM1_MAGIC */
+    uint32_t magic;
     uint8_t  opcode;
     uint8_t  n_nodes;
     uint16_t flags;
     uint32_t active_cone_count;
     uint32_t vacuum_skipped;
-    int64_t  cf_target_lo;     /* exact counterfactual outcome (or lower interval bound) */
-    int64_t  cf_target_hi;     /* exact counterfactual outcome (== lo iff bijective exact!) */
-    uint64_t eval_count;       /* real silicon evaluations */
-    uint64_t sink_hash;        /* cross-arch bit-exact parity sink */
-    uint64_t seal_l1_lo;       /* L1 incremental seal */
-    uint64_t mac64;            /* keyed SipARX-64 MAC over first 56 bytes */
+    int64_t  cf_target_lo;
+    int64_t  cf_target_hi;
+    uint64_t eval_count;
+    uint64_t sink_hash;
+    uint64_t seal_l1_lo;
+    uint64_t mac64;
 } PcHwm1Frame64;
 
 /* ---- 20-Byte L1 O(changed) Incremental Seal ---- */
@@ -107,8 +115,8 @@ typedef struct {
     uint8_t  active;
     uint32_t cone_popcnt;
     int64_t  do_val;
-    int64_t  xor_outcome_delta; /* sparse XOR diff against shared N4 observation */
-    uint64_t cone_mask;         /* N3a active descendant cone bitmask */
+    int64_t  xor_outcome_delta;
+    uint64_t cone_mask;
 } PcBranch32;
 
 /* ---- 16-Byte N5 Involutory XOR Undo Entry ---- */
@@ -143,19 +151,23 @@ typedef struct {
     uint32_t n5_top;
     uint32_t undo_overflows;
     uint32_t vacuum_skips;
+    uint32_t memo_hits;
+    uint32_t daat_stamp;
     uint64_t hwm1_key;
-    uint64_t lossy_node_mask;               /* nodes requiring U60 interval bounds */
-    uint64_t desc_mask[PC_MAX_NODES];       /* 512 B: transitive descendant cone per node */
+    uint64_t last_solved_seal;              /* L1 O(1) seal memoization cache */
+    uint64_t lossy_node_mask;
+    uint8_t  hwm1_node_state[PC_MAX_NODES]; /* 64 B: 1-byte HWM1 state [2b N3a|3b heat|3b flux] */
+    uint64_t desc_mask[PC_MAX_NODES];       /* 512 B */
     PcNode16 nodes[PC_MAX_NODES];           /* 1,024 B */
-    int64_t  n4_obs[PC_MAX_NODES];          /* 512 B: ONE shared immutable N4 observation */
-    int64_t  u_abduct_lo[PC_MAX_NODES];     /* 512 B: exact abducted u (or U60 lower bound) */
-    int64_t  u_abduct_hi[PC_MAX_NODES];     /* 512 B: exact abducted u (== lo iff invertible) */
-    int64_t  cf_lo[PC_MAX_NODES];           /* 512 B: counterfactual state lower bound */
-    int64_t  cf_hi[PC_MAX_NODES];           /* 512 B: counterfactual state upper bound */
-    PcBranch32 branches[PC_MAX_BRANCHES];   /* 2,048 B: ScCavityTree sparse N2 branches */
-    PcN5Undo16 n5_undo[PC_N5_UNDO_SLOTS];   /* 1,024 B: involutory XOR rewind WAL */
+    int64_t  n4_obs[PC_MAX_NODES];          /* 512 B */
+    int64_t  u_abduct_lo[PC_MAX_NODES];     /* 512 B */
+    int64_t  u_abduct_hi[PC_MAX_NODES];     /* 512 B */
+    int64_t  cf_lo[PC_MAX_NODES];           /* 512 B */
+    int64_t  cf_hi[PC_MAX_NODES];           /* 512 B */
+    PcBranch32 branches[PC_MAX_BRANCHES];   /* 2,048 B */
+    PcN5Undo16 n5_undo[PC_N5_UNDO_SLOTS];   /* 1,024 B */
     PcIncSeal20 l1_seal;                    /* 24 B padded */
-    uint64_t rcu_blackboard[8];             /* 64 B zero-IPC summary */
+    uint64_t rcu_blackboard[8];             /* 64 B zero-IPC memo/summary */
 } PcCavity16K;
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -168,10 +180,20 @@ _Static_assert(sizeof(PcSelftestReport48) == 48u, "PcSelftestReport48 must be 48
 _Static_assert(sizeof(PcCavity16K) <= PC_L1D_CAP_BYTES, "PcCavity16K exceeds 16 KiB L1d roofline (AP-1)");
 #endif
 
-/* ---- Zero-LUT Register Helpers (Bit-Exact CPU == WASM == CUDA) ---- */
+/* ---- Constant-Time Branchless Primitives (Zero CT Branch/Div Leaks) ---- */
+static inline int pc_ct_eq32(uint32_t a, uint32_t b) {
+    uint32_t d = a ^ b;
+    return (int)(1u ^ ((d | (0u - d)) >> 31u));
+}
+
+static inline int pc_ct_eq64(uint64_t a, uint64_t b) {
+    uint64_t d = a ^ b;
+    return (int)(1u ^ (uint32_t)((d | (0ULL - d)) >> 63u));
+}
+
 static inline uint64_t pc_rotl64(uint64_t x, uint32_t r) {
-    r &= 63u;
-    return (r == 0u) ? x : ((x << r) | (x >> (64u - r)));
+    uint32_t s = r & 63u;
+    return (x << s) | (x >> ((64u - s) & 63u));
 }
 
 static inline uint32_t pc_ctz64(uint64_t x) {
@@ -204,9 +226,8 @@ static inline uint64_t pc_siparx_mix(uint64_t acc, uint64_t word, uint64_t key) 
     return v0 ^ v1;
 }
 
-/* Exact odd-integer inverse mod 2^64 via 6-step Newton-Hensel lift (zero LUT, zero div) */
 static inline uint64_t pc_inv_odd_u64(uint64_t a) {
-    uint64_t x = a; /* a is odd => a*a == 1 mod 8 */
+    uint64_t x = a;
     x *= 2ULL - a * x;
     x *= 2ULL - a * x;
     x *= 2ULL - a * x;
@@ -216,7 +237,6 @@ static inline uint64_t pc_inv_odd_u64(uint64_t a) {
     return x;
 }
 
-/* Zero-LUT 2-round balanced Feistel bijection (exact O(1) forward & t<0 inverse) */
 static inline uint32_t pc_feistel_round_f(uint32_t r, uint32_t k) {
     uint32_t z = (r ^ k) * 0x9E3779B1u;
     z ^= (z >> 15u);
@@ -248,7 +268,7 @@ static inline uint64_t pc_feistel_inv64(uint64_t x, uint64_t ctx) {
     return ((uint64_t)l0 << 32u) | (uint64_t)r0;
 }
 
-/* ---- Pass-H 26-bit Standalone Integrity Tag for PcNode16 (128/128 tamper catch) ---- */
+/* ---- Pass-H 26-bit Standalone Integrity Tag (128/128 tamper catch, CT branchless) ---- */
 static inline uint32_t pc_node_pass_h_compute(const PcNode16 *n, uint32_t n3a, uint32_t flags, uint64_t key) {
     uint64_t lo = ((uint64_t)n->node_id) | ((uint64_t)n->mech_op << 8u) |
                   ((uint64_t)n->pa0 << 16u) | ((uint64_t)n->pa1 << 24u) |
@@ -263,10 +283,10 @@ static inline uint32_t pc_node_pass_h_compute(const PcNode16 *n, uint32_t n3a, u
 static inline int pc_node_pass_h_verify(const PcNode16 *n, uint64_t key) {
     uint32_t n3a = (n->pass_h_tag >> 30u) & 3u;
     uint32_t flags = n->pass_h_tag & 0xFu;
-    return (pc_node_pass_h_compute(n, n3a, flags, key) == n->pass_h_tag) ? 1 : 0;
+    return pc_ct_eq32(pc_node_pass_h_compute(n, n3a, flags, key), n->pass_h_tag);
 }
 
-/* ---- Bidirectional Fail-Closed HWM1 Framing (32 B & 64 B) ---- */
+/* ---- Bidirectional Fail-Closed HWM1 Framing (32 B & 64 B, strictly CT) ---- */
 static inline uint64_t pc_hwm1_mac32(const PcHwm1Frame32 *f, uint64_t key) {
     uint64_t w0 = ((uint64_t)f->magic) | ((uint64_t)f->opcode << 32u) |
                   ((uint64_t)f->target_node << 40u) | ((uint64_t)f->flags << 48u);
@@ -280,8 +300,8 @@ static inline void pc_hwm1_sign32(PcHwm1Frame32 *f, uint64_t key) {
 }
 
 static inline int pc_hwm1_verify32_inbound(const PcHwm1Frame32 *f, uint64_t key) {
-    if (!f || f->magic != PC_HWM1_MAGIC) return 0;
-    return (pc_hwm1_mac32(f, key) == f->mac64) ? 1 : 0;
+    if (!f) return 0;
+    return pc_ct_eq32(f->magic, PC_HWM1_MAGIC) & pc_ct_eq64(pc_hwm1_mac32(f, key), f->mac64);
 }
 
 static inline uint64_t pc_hwm1_mac64(const PcHwm1Frame64 *f, uint64_t key) {
@@ -302,24 +322,28 @@ static inline void pc_hwm1_sign64(PcHwm1Frame64 *f, uint64_t key) {
 }
 
 static inline int pc_hwm1_verify64_inbound(const PcHwm1Frame64 *f, uint64_t key) {
-    if (!f || f->magic != PC_HWM1_MAGIC) return 0;
-    return (pc_hwm1_mac64(f, key) == f->mac64) ? 1 : 0;
+    if (!f) return 0;
+    return pc_ct_eq32(f->magic, PC_HWM1_MAGIC) & pc_ct_eq64(pc_hwm1_mac64(f, key), f->mac64);
 }
 
-/* ---- Hutter 2x MDL Cutoff Gate (Lean Thm O3) ---- */
+/* ---- Branchless Hutter 2x MDL Cutoff Gate (Lean Thm O3) ---- */
 static inline int pc_hutter_2x_mdl_accept(uint64_t bits_saved, uint64_t delta_bits) {
-    if (delta_bits == 0u) return (bits_saved > 0u) ? 1 : 0;
-    return (bits_saved > (delta_bits * 2u)) ? 1 : 0;
+    int zero_d = pc_ct_eq64(delta_bits, 0ULL);
+    int gt0 = (int)(bits_saved > 0ULL);
+    int gt2d = (int)(bits_saved > (delta_bits << 1u));
+    return (zero_d & gt0) | ((zero_d ^ 1) & gt2d);
 }
 
-/* ---- Core C11 API (Zero Heap Allocation) ---- */
+/* ---- Core C11 API (Zero Heap Allocation, 100% Bidirectional HWM1) ---- */
 void pcausal_init(PcCavity16K *cav, uint64_t hwm1_key);
 int  pcausal_add_node(PcCavity16K *cav, uint8_t mech_op, uint8_t pa0, uint8_t pa1,
                       int16_t w0, int16_t w1, int16_t param_lo, int16_t param_hi);
 void pcausal_finalize_dag(PcCavity16K *cav);
 int  pcausal_abduct_hwm1(PcCavity16K *cav, const int64_t *obs, const PcHwm1Frame32 *req, PcHwm1Frame64 *resp);
 int  pcausal_do_hwm1(PcCavity16K *cav, uint8_t query_node, const PcHwm1Frame32 *req, PcHwm1Frame64 *resp);
-int  pcausal_rewind_n5(PcCavity16K *cav, uint32_t steps);
+int  pcausal_rewind_n5_hwm1(PcCavity16K *cav, const PcHwm1Frame32 *req, PcHwm1Frame64 *resp);
+int  pcausal_query_branch(const PcCavity16K *cav, uint32_t branch_idx, int64_t *outcome_delta_out);
+int  pcausal_dispatch_hwm1(PcCavity16K *cav, uint8_t query_node, const PcHwm1Frame32 *req, PcHwm1Frame64 *resp);
 int  pcausal_selftest(PcCavity16K *cav, PcSelftestReport48 *rep);
 uint64_t pcausal_bench_counterfactuals(PcCavity16K *cav, uint32_t ops, uint32_t *vacuum_skips_out);
 

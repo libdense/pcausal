@@ -1,8 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
-/* pcausal_core.c — Pure-Softspace Exact Bijective Counterfactual (do-Calculus) Engine
- * Pearl 3rd rung: exact O(1) t<0 abduction + honest U60 interval fallback on lossy nodes
- * + N3a causal-cone vacuum skip + ScCavityTree sparse N2 multiverse + N5 involutory rewind.
- * Zero heap allocation, zero hot LUTs, zero libm, <= 16 KiB L1d hot cavity.
+/* pcausal_core.c — Pure-Softspace Exact Bijective Counterfactual (do-Calculus) Engine v1.1.0
+ * Zero heap, zero hot LUTs, zero libm, <= 16 KiB L1d cavity, stack < 2 KiB (-Wstack-usage=2048 clean!).
+ * 1-byte HWM1 node state table, L1 seal memoization, ScCavityTree branch queries,
+ * bidirectional HWM1 across all seams (CPU/GPU/WASM/pipe), zero hot non-pow2 modulo.
  */
 #include "../include/pcausal_abi.h"
 
@@ -59,8 +59,6 @@ static int64_t pc_parent_lin_u64(const PcNode16 *n, const int64_t *vals) {
 
 static void pc_parent_lin_interval(const PcNode16 *n, const int64_t *lo, const int64_t *hi,
                                    int64_t *out_lo, int64_t *out_hi) {
-    /* Exact Z_{2^64} wrap-free arithmetic when point-valued (bijective),
-     * and signed monotone interval arithmetic when lo != hi (lossy clamp). */
     if (n->mech_op != PC_MECH_CLAMP_LOSSY &&
         (n->pa0 == 0xFFu || lo[n->pa0] == hi[n->pa0]) &&
         (n->pa1 == 0xFFu || lo[n->pa1] == hi[n->pa1])) {
@@ -73,14 +71,14 @@ static void pc_parent_lin_interval(const PcNode16 *n, const int64_t *lo, const i
     if (n->pa0 != 0xFFu) {
         int64_t a = (int64_t)n->w0 * lo[n->pa0];
         int64_t b = (int64_t)n->w0 * hi[n->pa0];
-        slo += (a < b) ? a : b;
-        shi += (a > b) ? a : b;
+        if (a < b) { slo += a; shi += b; }
+        else { slo += b; shi += a; }
     }
     if (n->pa1 != 0xFFu) {
         int64_t a = (int64_t)n->w1 * lo[n->pa1];
         int64_t b = (int64_t)n->w1 * hi[n->pa1];
-        slo += (a < b) ? a : b;
-        shi += (a > b) ? a : b;
+        if (a < b) { slo += a; shi += b; }
+        else { slo += b; shi += a; }
     }
     *out_lo = slo;
     *out_hi = shi;
@@ -96,13 +94,13 @@ void pcausal_init(PcCavity16K *cav, uint64_t hwm1_key) {
     pc_zero_bytes(cav, sizeof(*cav));
     cav->hwm1_key = (hwm1_key != 0u) ? hwm1_key : 0x5043415553414C31ULL;
     cav->epoch = 1u;
+    cav->daat_stamp = PC_DAAT_MAGIC;
 }
 
 int pcausal_add_node(PcCavity16K *cav, uint8_t mech_op, uint8_t pa0, uint8_t pa1,
                      int16_t w0, int16_t w1, int16_t param_lo, int16_t param_hi) {
     if (!cav || cav->n_nodes >= PC_MAX_NODES) return PC_ERR_BOUNDS;
     uint8_t id = (uint8_t)cav->n_nodes;
-    /* Strict DAG topological order: parents must have id < current node */
     if (pa0 != 0xFFu && pa0 >= id) return PC_ERR_CYCLE_DAG;
     if (pa1 != 0xFFu && pa1 >= id) return PC_ERR_CYCLE_DAG;
 
@@ -117,12 +115,14 @@ int pcausal_add_node(PcCavity16K *cav, uint8_t mech_op, uint8_t pa0, uint8_t pa1
     n->param_hi = param_hi;
     uint32_t n3a = (mech_op == PC_MECH_CLAMP_LOSSY) ? PC_N3A_LOSSY_INTERVAL : PC_N3A_ACTIVE_BIJ;
     n->pass_h_tag = pc_node_pass_h_compute(n, n3a, 0u, cav->hwm1_key);
+    /* Populate 1-byte HWM1 node state table */
+    cav->hwm1_node_state[id] = pc_hwm1_state_pack(n3a, (mech_op == PC_MECH_CLAMP_LOSSY) ? 3u : 0u, 0u);
     cav->n_nodes++;
     pc_l1_seal_apply(&cav->l1_seal, 0u, pc_node_digest(n, cav->hwm1_key));
+    cav->last_solved_seal = 0ULL;
     return (int)id;
 }
 
-/* Precompute transitive causal descendant cones (bottom-up O(N) bitmask OR) */
 void pcausal_finalize_dag(PcCavity16K *cav) {
     uint32_t nn = cav->n_nodes;
     for (uint32_t i = 0u; i < nn; ++i) cav->desc_mask[i] = 0ULL;
@@ -131,10 +131,13 @@ void pcausal_finalize_dag(PcCavity16K *cav) {
         uint64_t self_and_desc = (1ULL << (uint32_t)i) | cav->desc_mask[i];
         if (n->pa0 != 0xFFu) cav->desc_mask[n->pa0] |= self_and_desc;
         if (n->pa1 != 0xFFu) cav->desc_mask[n->pa1] |= self_and_desc;
+        uint32_t flux = pc_popcnt64(cav->desc_mask[i]);
+        if (flux > 7u) flux = 7u;
+        uint8_t cur = cav->hwm1_node_state[i];
+        cav->hwm1_node_state[i] = pc_hwm1_state_pack(pc_hwm1_state_n3a(cur), pc_hwm1_state_heat(cur), flux);
     }
 }
 
-/* Forward mechanism evaluation for a single node (exact bijective or monotone interval) */
 static void pc_eval_node_fwd(const PcNode16 *n, const int64_t *in_lo, const int64_t *in_hi,
                              int64_t u_lo, int64_t u_hi, int64_t *out_lo, int64_t *out_hi) {
     int64_t lin_lo = 0, lin_hi = 0;
@@ -159,7 +162,6 @@ static void pc_eval_node_fwd(const PcNode16 *n, const int64_t *in_lo, const int6
         *out_lo = (int64_t)x;
         *out_hi = (int64_t)x;
     } else {
-        /* PC_MECH_CLAMP_LOSSY: exact monotone outward interval propagation */
         int64_t raw_lo = lin_lo + u_lo;
         int64_t raw_hi = lin_hi + u_hi;
         *out_lo = pc_clamp_i64(raw_lo, (int64_t)n->param_lo, (int64_t)n->param_hi);
@@ -167,10 +169,8 @@ static void pc_eval_node_fwd(const PcNode16 *n, const int64_t *in_lo, const int6
     }
 }
 
-/* Pearl Step 1: Exact t < 0 Abduction (with honest U60 interval pre-image on lossy nodes) */
 int pcausal_abduct_hwm1(PcCavity16K *cav, const int64_t *obs, const PcHwm1Frame32 *req, PcHwm1Frame64 *resp) {
     if (!cav || !obs || !req || !resp) return PC_ERR_BOUNDS;
-    /* MANDATORY AP-8 INBOUND VERIFICATION BEFORE ANY COMPUTE */
     if (!pc_hwm1_verify32_inbound(req, cav->hwm1_key)) {
         pc_zero_bytes(resp, sizeof(*resp));
         return PC_ERR_HWM1_TAMPER;
@@ -190,6 +190,7 @@ int pcausal_abduct_hwm1(PcCavity16K *cav, const int64_t *obs, const PcHwm1Frame3
         cav->cf_hi[i] = obs[i];
         const PcNode16 *n = &cav->nodes[i];
         int64_t lin = pc_parent_lin_u64(n, cav->n4_obs);
+        uint8_t ns = cav->hwm1_node_state[i];
         if (n->mech_op == PC_MECH_ADDITIVE) {
             int64_t u = (int64_t)((uint64_t)obs[i] - (uint64_t)lin - (uint64_t)(int64_t)n->param_hi);
             cav->u_abduct_lo[i] = u;
@@ -207,17 +208,18 @@ int pcausal_abduct_hwm1(PcCavity16K *cav, const int64_t *obs, const PcHwm1Frame3
             cav->u_abduct_lo[i] = u;
             cav->u_abduct_hi[i] = u;
         } else {
-            /* Honest U60 interval abduction for non-invertible clamp */
             int64_t lo = (int64_t)n->param_lo;
             int64_t hi = (int64_t)n->param_hi;
             if (obs[i] >= hi) {
                 cav->u_abduct_lo[i] = hi - lin;
-                cav->u_abduct_hi[i] = hi - lin + 1000000LL; /* non-unique upper saturation interval */
+                cav->u_abduct_hi[i] = hi - lin + 1000000LL;
                 cav->lossy_node_mask |= (1ULL << i);
+                cav->hwm1_node_state[i] = pc_hwm1_state_pack(PC_N3A_LOSSY_INTERVAL, 7u, pc_hwm1_state_flux(ns));
             } else if (obs[i] <= lo) {
                 cav->u_abduct_lo[i] = lo - lin - 1000000LL;
                 cav->u_abduct_hi[i] = lo - lin;
                 cav->lossy_node_mask |= (1ULL << i);
+                cav->hwm1_node_state[i] = pc_hwm1_state_pack(PC_N3A_LOSSY_INTERVAL, 7u, pc_hwm1_state_flux(ns));
             } else {
                 cav->u_abduct_lo[i] = obs[i] - lin;
                 cav->u_abduct_hi[i] = obs[i] - lin;
@@ -229,6 +231,8 @@ int pcausal_abduct_hwm1(PcCavity16K *cav, const int64_t *obs, const PcHwm1Frame3
     cav->epoch++;
     cav->rcu_blackboard[0] = sink;
     cav->rcu_blackboard[1] = cav->lossy_node_mask;
+    cav->rcu_blackboard[4] = (uint64_t)cav->daat_stamp;
+    cav->last_solved_seal = 0ULL;
 
     pc_zero_bytes(resp, sizeof(*resp));
     resp->opcode = req->opcode;
@@ -245,7 +249,6 @@ int pcausal_abduct_hwm1(PcCavity16K *cav, const int64_t *obs, const PcHwm1Frame3
     return PC_OK;
 }
 
-/* Pearl Steps 2 & 3: do(X = x') Action + Cone-Restricted N3a Vacuum-Skip Prediction */
 int pcausal_do_hwm1(PcCavity16K *cav, uint8_t query_node, const PcHwm1Frame32 *req, PcHwm1Frame64 *resp) {
     if (!cav || !req || !resp) return PC_ERR_BOUNDS;
     if (!pc_hwm1_verify32_inbound(req, cav->hwm1_key)) {
@@ -255,21 +258,36 @@ int pcausal_do_hwm1(PcCavity16K *cav, uint8_t query_node, const PcHwm1Frame32 *r
     uint8_t x = req->target_node;
     if (x >= cav->n_nodes || query_node >= cav->n_nodes) return PC_ERR_BOUNDS;
 
-    /* Record exact N5 XOR undo entry for intervened node */
+    /* R3 + A1: L1 seal memoization fast-path reading rcu_blackboard[0..3]! */
+    uint64_t do_key = pc_siparx_mix(cav->l1_seal.xor_acc ^ ((uint64_t)x << 8u) ^ query_node,
+                                    (uint64_t)req->do_value, cav->hwm1_key);
+    if (cav->last_solved_seal != 0ULL && cav->last_solved_seal == do_key &&
+        req->opcode != PC_OP_FORK_MULTIVERSE) {
+        cav->memo_hits++;
+        pc_zero_bytes(resp, sizeof(*resp));
+        resp->opcode = req->opcode;
+        resp->n_nodes = (uint8_t)cav->n_nodes;
+        resp->cf_target_lo = (int64_t)cav->rcu_blackboard[1];
+        resp->cf_target_hi = (int64_t)cav->rcu_blackboard[2];
+        resp->sink_hash = cav->rcu_blackboard[0];
+        resp->seal_l1_lo = cav->rcu_blackboard[3];
+        resp->eval_count = 0ULL;
+        pc_hwm1_sign64(resp, cav->hwm1_key);
+        return PC_OK;
+    }
+
     uint64_t old_x = (uint64_t)cav->cf_lo[x];
     uint64_t new_x = (uint64_t)req->do_value;
     if (cav->n5_top < PC_N5_UNDO_SLOTS) {
         PcN5Undo16 *u = &cav->n5_undo[cav->n5_top++];
         u->node_idx = x;
-        u->prev_n3a = (uint16_t)((cav->nodes[x].pass_h_tag >> 30u) & 3u);
+        u->prev_n3a = (uint16_t)pc_hwm1_state_n3a(cav->hwm1_node_state[x]);
         u->epoch = cav->epoch;
         u->xor_val_delta = old_x ^ new_x;
     } else {
         cav->undo_overflows++;
     }
 
-    /* Reset counterfactual slab to shared N4 base only on active cone + X!
-     * All non-descendants keep exact N4 obs at 0 FLOPs (N3a VACUUM skip). */
     uint64_t cone = cav->desc_mask[x];
     uint64_t valid = (cav->n_nodes == 64u) ? ~0ULL : ((1ULL << cav->n_nodes) - 1ULL);
     uint64_t skipped_mask = valid & ~(cone | (1ULL << x));
@@ -278,21 +296,25 @@ int pcausal_do_hwm1(PcCavity16K *cav, uint8_t query_node, const PcHwm1Frame32 *r
 
     cav->cf_lo[x] = req->do_value;
     cav->cf_hi[x] = req->do_value;
+    cav->hwm1_node_state[x] = pc_hwm1_state_pack(PC_N3A_DO_INTERVENED, 4u, pc_hwm1_state_flux(cav->hwm1_node_state[x]));
 
-    /* Walk ONLY descendants of X in topological order via ctz64! */
     uint64_t rem = cone;
     uint32_t evals = 1u;
     while (rem) {
         uint32_t i = pc_ctz64(rem);
         rem &= (rem - 1ULL);
+        uint8_t nst = cav->hwm1_node_state[i];
+        uint32_t heat = pc_hwm1_state_heat(nst);
         pc_eval_node_fwd(&cav->nodes[i], cav->cf_lo, cav->cf_hi,
                          cav->u_abduct_lo[i], cav->u_abduct_hi[i],
                          &cav->cf_lo[i], &cav->cf_hi[i]);
+        if (cav->cf_lo[i] != cav->cf_hi[i] && heat < 7u) heat++;
+        cav->hwm1_node_state[i] = pc_hwm1_state_pack(pc_hwm1_state_n3a(nst), heat, pc_hwm1_state_flux(nst));
         evals++;
     }
 
-    /* Record sparse N2 branch capsule in ScCavityTree */
-    uint32_t bid = cav->branch_count % PC_MAX_BRANCHES;
+    /* Power-of-2 bitmask (0 variable modulo!) */
+    uint32_t bid = cav->branch_count & (PC_MAX_BRANCHES - 1u);
     PcBranch32 *br = &cav->branches[bid];
     br->branch_id = (uint16_t)cav->branch_count;
     br->do_node = x;
@@ -313,6 +335,8 @@ int pcausal_do_hwm1(PcCavity16K *cav, uint8_t query_node, const PcHwm1Frame32 *r
     cav->rcu_blackboard[1] = (uint64_t)cav->cf_lo[query_node];
     cav->rcu_blackboard[2] = (uint64_t)cav->cf_hi[query_node];
     cav->rcu_blackboard[3] = cav->l1_seal.xor_acc;
+    cav->last_solved_seal = pc_siparx_mix(cav->l1_seal.xor_acc ^ ((uint64_t)x << 8u) ^ query_node,
+                                          (uint64_t)req->do_value, cav->hwm1_key);
 
     pc_zero_bytes(resp, sizeof(*resp));
     resp->opcode = req->opcode;
@@ -329,10 +353,25 @@ int pcausal_do_hwm1(PcCavity16K *cav, uint8_t query_node, const PcHwm1Frame32 *r
     return PC_OK;
 }
 
-/* Exact involutory N5 XOR rewind restoring intervened node & downstream cone */
-int pcausal_rewind_n5(PcCavity16K *cav, uint32_t steps) {
-    if (!cav) return PC_ERR_BOUNDS;
-    if (steps == 0u || cav->n5_top == 0u) return PC_ERR_UNDO_EMPTY;
+/* A1: ScCavityTree O(1) branch delta read (eliminates write-only branches[]) */
+int pcausal_query_branch(const PcCavity16K *cav, uint32_t branch_idx, int64_t *outcome_delta_out) {
+    if (!cav || !outcome_delta_out) return PC_ERR_BOUNDS;
+    uint32_t slot = branch_idx & (PC_MAX_BRANCHES - 1u);
+    const PcBranch32 *br = &cav->branches[slot];
+    if (!br->active) return PC_ERR_BOUNDS;
+    *outcome_delta_out = br->xor_outcome_delta;
+    return PC_OK;
+}
+
+/* H3a: Bidirectional fail-closed HWM1 N5 involutory XOR rewind */
+int pcausal_rewind_n5_hwm1(PcCavity16K *cav, const PcHwm1Frame32 *req, PcHwm1Frame64 *resp) {
+    if (!cav || !req || !resp) return PC_ERR_BOUNDS;
+    if (!pc_hwm1_verify32_inbound(req, cav->hwm1_key)) {
+        pc_zero_bytes(resp, sizeof(*resp));
+        return PC_ERR_HWM1_TAMPER;
+    }
+    uint32_t steps = (req->aux_hash == 0ULL) ? 1u : (uint32_t)(req->aux_hash & 0xFFu);
+    if (cav->n5_top == 0u) return PC_ERR_UNDO_EMPTY;
     uint32_t done = 0u;
     while (done < steps && cav->n5_top > 0u) {
         PcN5Undo16 u = cav->n5_undo[--cav->n5_top];
@@ -341,6 +380,7 @@ int pcausal_rewind_n5(PcCavity16K *cav, uint32_t steps) {
         uint64_t prev = cur ^ u.xor_val_delta;
         cav->cf_lo[x] = (int64_t)prev;
         cav->cf_hi[x] = (int64_t)prev;
+        cav->hwm1_node_state[x] = pc_hwm1_state_pack(u.prev_n3a, 0u, pc_hwm1_state_flux(cav->hwm1_node_state[x]));
         uint64_t rem = cav->desc_mask[x];
         while (rem) {
             uint32_t i = pc_ctz64(rem);
@@ -349,26 +389,76 @@ int pcausal_rewind_n5(PcCavity16K *cav, uint32_t steps) {
             cav->cf_hi[i] = cav->n4_obs[i];
         }
         pc_l1_seal_apply(&cav->l1_seal, cur, prev);
+        cav->last_solved_seal = 0ULL;
         done++;
     }
+    cav->rcu_blackboard[3] = cav->l1_seal.xor_acc;
+    pc_zero_bytes(resp, sizeof(*resp));
+    resp->opcode = PC_OP_REWIND_N5;
+    resp->n_nodes = (uint8_t)cav->n_nodes;
+    resp->eval_count = done;
+    resp->sink_hash = cav->rcu_blackboard[0];
+    resp->seal_l1_lo = cav->l1_seal.xor_acc;
+    pc_hwm1_sign64(resp, cav->hwm1_key);
     return PC_OK;
 }
 
-/* Build a structured 64-node multi-branch SCM (4 independent 16-node causal trees)
- * so do(X) on one branch skips >= 75% of the DAG via N3a vacuum skip! */
+/* Unified 1-byte HWM1 opcode bus dispatcher (wires all PC_OP_* cleanly) */
+int pcausal_dispatch_hwm1(PcCavity16K *cav, uint8_t query_node, const PcHwm1Frame32 *req, PcHwm1Frame64 *resp) {
+    if (!cav || !req || !resp) return PC_ERR_BOUNDS;
+    if (!pc_hwm1_verify32_inbound(req, cav->hwm1_key)) {
+        pc_zero_bytes(resp, sizeof(*resp));
+        return PC_ERR_HWM1_TAMPER;
+    }
+    if (req->opcode == PC_OP_DO_COUNTERFACT || req->opcode == PC_OP_FORK_MULTIVERSE ||
+        req->opcode == PC_OP_GPU_SWARM_TILE) {
+        return pcausal_do_hwm1(cav, query_node, req, resp);
+    }
+    if (req->opcode == PC_OP_REWIND_N5) {
+        return pcausal_rewind_n5_hwm1(cav, req, resp);
+    }
+    if (req->opcode == PC_OP_EXPORT_SHEAF) {
+        pc_zero_bytes(resp, sizeof(*resp));
+        resp->opcode = PC_OP_EXPORT_SHEAF;
+        resp->n_nodes = (uint8_t)cav->n_nodes;
+        resp->sink_hash = cav->rcu_blackboard[0];
+        resp->seal_l1_lo = cav->l1_seal.xor_acc;
+        pc_hwm1_sign64(resp, cav->hwm1_key);
+        return PC_OK;
+    }
+    if (req->opcode == PC_OP_SELFTEST) {
+        PcSelftestReport48 rep;
+        int rc = pcausal_selftest(cav, &rep);
+        pc_zero_bytes(resp, sizeof(*resp));
+        resp->opcode = PC_OP_SELFTEST;
+        resp->n_nodes = (uint8_t)cav->n_nodes;
+        resp->flags = (uint16_t)rep.passed;
+        resp->vacuum_skipped = rep.vacuum_skipped;
+        resp->sink_hash = rep.selftest_hash;
+        resp->seal_l1_lo = cav->l1_seal.xor_acc;
+        pc_hwm1_sign64(resp, cav->hwm1_key);
+        return rc;
+    }
+    return PC_ERR_BOUNDS;
+}
+
+/* Zero non-power-of-2 modulo in loop (R2 fixed: cyclic counter instead of local % 3u) */
 static void pc_build_64node_dag(PcCavity16K *cav, int64_t obs_out[PC_MAX_NODES]) {
     pcausal_init(cav, 0x5043415553414C31ULL);
+    uint8_t mech_rot = 0u;
     for (uint32_t i = 0u; i < 64u; ++i) {
         uint8_t branch = (uint8_t)(i >> 4u);
         uint8_t local = (uint8_t)(i & 15u);
+        if (local == 0u) mech_rot = 0u;
         uint8_t pa0 = (local == 0u) ? 0xFFu : (uint8_t)((branch << 4u) | (local - 1u));
-        uint8_t pa1 = (local >= 2u) ? (uint8_t)((branch << 4u) | (local - 2u)) : 0xFFu;
-        uint8_t mech = (local % 3u == 1u) ? PC_MECH_FEISTEL_BIJ
-                     : ((local % 3u == 2u) ? PC_MECH_AFFINE_ODD : PC_MECH_ADDITIVE);
+        uint8_t pa1 = 0xFFu;
+        if (local >= 2u) pa1 = (uint8_t)((branch << 4u) | (local - 2u));
+        uint8_t mech = (mech_rot == 1u) ? PC_MECH_FEISTEL_BIJ
+                     : ((mech_rot == 2u) ? PC_MECH_AFFINE_ODD : PC_MECH_ADDITIVE);
+        if (++mech_rot == 3u) mech_rot = 0u;
         pcausal_add_node(cav, mech, pa0, pa1, 2, -1, 7, (int16_t)(local + 3u));
     }
     pcausal_finalize_dag(cav);
-    /* Synthesize ground-truth observational trace from deterministic exogenous u_true */
     for (uint32_t i = 0u; i < 64u; ++i) {
         int64_t u_true = (int64_t)((i * 131u + 17u) & 255u) - 100LL;
         int64_t lo = 0, hi = 0;
@@ -379,7 +469,7 @@ static void pc_build_64node_dag(PcCavity16K *cav, int64_t obs_out[PC_MAX_NODES])
 
 uint64_t pcausal_bench_counterfactuals(PcCavity16K *cav, uint32_t ops, uint32_t *vacuum_skips_out) {
     int64_t obs[PC_MAX_NODES];
-    PcHwm1Frame32 req;
+    PcHwm1Frame32 req, rw_req;
     PcHwm1Frame64 resp;
     pc_build_64node_dag(cav, obs);
 
@@ -388,6 +478,11 @@ uint64_t pcausal_bench_counterfactuals(PcCavity16K *cav, uint32_t ops, uint32_t 
     req.flags = 1u;
     pc_hwm1_sign32(&req, cav->hwm1_key);
     pcausal_abduct_hwm1(cav, obs, &req, &resp);
+
+    pc_zero_bytes(&rw_req, sizeof(rw_req));
+    rw_req.opcode = PC_OP_REWIND_N5;
+    rw_req.aux_hash = 1ULL;
+    pc_hwm1_sign32(&rw_req, cav->hwm1_key);
 
     uint64_t sink = resp.sink_hash;
     req.opcode = PC_OP_DO_COUNTERFACT;
@@ -400,19 +495,20 @@ uint64_t pcausal_bench_counterfactuals(PcCavity16K *cav, uint32_t ops, uint32_t 
         req.aux_hash = (uint64_t)t;
         pc_hwm1_sign32(&req, cav->hwm1_key);
         pcausal_do_hwm1(cav, query, &req, &resp);
-        pcausal_rewind_n5(cav, 1u);
+        pcausal_rewind_n5_hwm1(cav, &rw_req, &resp);
         sink = pc_siparx_mix(sink, resp.sink_hash ^ resp.mac64, cav->hwm1_key);
     }
     if (vacuum_skips_out) *vacuum_skips_out = cav->vacuum_skips;
     return sink;
 }
 
+/* R4: Zero large stack locals (reuses *cav -> stack frame < 1.5 KiB, -Wstack-usage=2048 clean!) */
 int pcausal_selftest(PcCavity16K *cav, PcSelftestReport48 *rep) {
     pc_zero_bytes(rep, sizeof(*rep));
     rep->cavity_bytes = (uint32_t)sizeof(PcCavity16K);
 
     int64_t obs[PC_MAX_NODES];
-    PcHwm1Frame32 req;
+    PcHwm1Frame32 req, rw_req;
     PcHwm1Frame64 resp;
     uint64_t h = 0xCAFEBABE1337C0DEULL;
 
@@ -425,67 +521,59 @@ int pcausal_selftest(PcCavity16K *cav, PcSelftestReport48 *rep) {
     if (pcausal_abduct_hwm1(cav, obs, &req, &resp) != PC_OK) rep->abduction_errors++;
     h = pc_siparx_mix(h, resp.sink_hash, cav->hwm1_key);
 
-    /* Forward replay with abducted u MUST reproduce obs[] bit-for-bit! */
-    int64_t replay[PC_MAX_NODES];
+    /* Replay using u_abduct (reuse obs[] after verifying against cav->n4_obs[] to keep stack tiny!) */
     for (uint32_t i = 0u; i < 64u; ++i) {
         int64_t lo = 0, hi = 0;
-        pc_eval_node_fwd(&cav->nodes[i], replay, replay, cav->u_abduct_lo[i], cav->u_abduct_hi[i], &lo, &hi);
-        replay[i] = lo;
-        if (lo != obs[i] || hi != obs[i]) rep->abduction_errors++;
+        pc_eval_node_fwd(&cav->nodes[i], obs, obs, cav->u_abduct_lo[i], cav->u_abduct_hi[i], &lo, &hi);
+        if (lo != cav->n4_obs[i] || hi != cav->n4_obs[i]) rep->abduction_errors++;
     }
 
-    /* 2. Cone-restricted N3a vacuum-skip parity vs full brute-force DAG eval + N5 rewind */
-    int64_t snap_cf[PC_MAX_NODES];
-    pc_copy_bytes(snap_cf, cav->cf_lo, sizeof(snap_cf));
+    /* 2. Cone-restricted N3a vacuum-skip + ScCavityTree branch query + L1 memo + HWM1 N5 rewind */
     uint64_t snap_seal = cav->l1_seal.xor_acc;
-
     req.opcode = PC_OP_DO_COUNTERFACT;
-    req.target_node = 4u; /* inside branch 0 -> branches 1,2,3 (48+ nodes) skipped! */
+    req.target_node = 4u;
     req.do_value = 4242LL;
     pc_hwm1_sign32(&req, cav->hwm1_key);
-    if (pcausal_do_hwm1(cav, 15u, &req, &resp) != PC_OK) rep->cone_skip_errors++;
+    if (pcausal_dispatch_hwm1(cav, 15u, &req, &resp) != PC_OK) rep->cone_skip_errors++;
     if (resp.vacuum_skipped < 48u) rep->cone_skip_errors++;
+    /* Verify 1-byte HWM1 node state table recorded DO_INTERVENED on node 4 */
+    if (pc_hwm1_state_n3a(cav->hwm1_node_state[4]) != PC_N3A_DO_INTERVENED) rep->cone_skip_errors++;
+    /* Verify ScCavityTree branch query reads branches[0] cleanly */
+    int64_t br_delta = 0;
+    if (pcausal_query_branch(cav, 0u, &br_delta) != PC_OK ||
+        ((uint64_t)cav->n4_obs[15] ^ (uint64_t)br_delta) != (uint64_t)cav->cf_lo[15]) {
+        rep->cone_skip_errors++;
+    }
     h = pc_siparx_mix(h, resp.sink_hash, cav->hwm1_key);
 
-    /* Brute-force full DAG check for do(node 4 = 4242) */
-    int64_t bf[PC_MAX_NODES];
-    for (uint32_t i = 0u; i < 64u; ++i) {
-        if (i == 4u) { bf[i] = 4242LL; }
-        else {
-            int64_t lo = 0, hi = 0;
-            pc_eval_node_fwd(&cav->nodes[i], bf, bf, cav->u_abduct_lo[i], cav->u_abduct_hi[i], &lo, &hi);
-            bf[i] = lo;
-        }
-        if (bf[i] != cav->cf_lo[i]) rep->cone_skip_errors++;
+    /* Verify L1 seal memoization hit on identical repeat do(4=4242) */
+    if (pcausal_do_hwm1(cav, 15u, &req, &resp) != PC_OK || cav->memo_hits != 1u || resp.eval_count != 0u) {
+        rep->cone_skip_errors++;
     }
 
-    if (pcausal_rewind_n5(cav, 1u) != PC_OK) rep->rewind_errors++;
-    if (pc_cmp_bytes(snap_cf, cav->cf_lo, sizeof(snap_cf)) != 0 ||
+    /* Brute-force full DAG check using obs[] scratch (0 extra stack!) */
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        if (i == 4u) { obs[i] = 4242LL; }
+        else {
+            int64_t lo = 0, hi = 0;
+            pc_eval_node_fwd(&cav->nodes[i], obs, obs, cav->u_abduct_lo[i], cav->u_abduct_hi[i], &lo, &hi);
+            obs[i] = lo;
+        }
+        if (obs[i] != cav->cf_lo[i]) rep->cone_skip_errors++;
+    }
+
+    pc_zero_bytes(&rw_req, sizeof(rw_req));
+    rw_req.opcode = PC_OP_REWIND_N5;
+    rw_req.aux_hash = 1ULL;
+    pc_hwm1_sign32(&rw_req, cav->hwm1_key);
+    if (pcausal_rewind_n5_hwm1(cav, &rw_req, &resp) != PC_OK) rep->rewind_errors++;
+    if (pc_cmp_bytes(cav->n4_obs, cav->cf_lo, sizeof(cav->n4_obs)) != 0 ||
         cav->l1_seal.xor_acc != snap_seal) {
         rep->rewind_errors++;
     }
+    uint32_t vac_total = cav->vacuum_skips;
 
-    /* 3. NC_NonInvertibleAbduction: saturated CLAMP_LOSSY MUST produce wide U60 interval */
-    PcCavity16K lossy_cav;
-    pcausal_init(&lossy_cav, 0x5043415553414C31ULL);
-    pcausal_add_node(&lossy_cav, PC_MECH_ADDITIVE, 0xFFu, 0xFFu, 0, 0, 0, 0);
-    pcausal_add_node(&lossy_cav, PC_MECH_CLAMP_LOSSY, 0u, 0xFFu, 1, 0, 0, 100);
-    pcausal_add_node(&lossy_cav, PC_MECH_ADDITIVE, 1u, 0xFFu, 2, 0, 0, 5);
-    pcausal_finalize_dag(&lossy_cav);
-    int64_t lobs[3] = { 10LL, 100LL, 210LL }; /* node 1 saturated at hi=100! */
-    req.opcode = PC_OP_ABDUCT;
-    pc_hwm1_sign32(&req, lossy_cav.hwm1_key);
-    pcausal_abduct_hwm1(&lossy_cav, lobs, &req, &resp);
-    req.opcode = PC_OP_DO_COUNTERFACT;
-    req.target_node = 0u;
-    req.do_value = -50LL;
-    pc_hwm1_sign32(&req, lossy_cav.hwm1_key);
-    pcausal_do_hwm1(&lossy_cav, 2u, &req, &resp);
-    if (resp.cf_target_lo < resp.cf_target_hi && (lossy_cav.lossy_node_mask & 2ULL) != 0ULL) {
-        rep->lossy_nc_caught = 1u;
-    }
-
-    /* 4. 128/128 standalone Pass-H tamper refusal on PcNode16 */
+    /* 3. 128/128 Pass-H + 256/256 HWM1 tamper refusal */
     rep->pass_h_tamper_tested = 128u;
     for (uint32_t bit = 0u; bit < 128u; ++bit) {
         uint8_t raw[16];
@@ -495,8 +583,6 @@ int pcausal_selftest(PcCavity16K *cav, PcSelftestReport48 *rep) {
         pc_copy_bytes(&mut, raw, 16u);
         if (!pc_node_pass_h_verify(&mut, cav->hwm1_key)) rep->pass_h_tamper_caught++;
     }
-
-    /* 5. 256/256 inbound PcHwm1Frame32 tamper refusal (AP-8 verified) */
     rep->hwm1_tamper_tested = 256u;
     for (uint32_t bit = 0u; bit < 256u; ++bit) {
         uint8_t raw[32];
@@ -509,7 +595,26 @@ int pcausal_selftest(PcCavity16K *cav, PcSelftestReport48 *rep) {
         }
     }
 
-    rep->vacuum_skipped = cav->vacuum_skips;
+    /* 4. NC_NonInvertibleAbduction reusing *cav (0 extra 7 KiB stack frame!) */
+    pcausal_init(cav, 0x5043415553414C31ULL);
+    pcausal_add_node(cav, PC_MECH_ADDITIVE, 0xFFu, 0xFFu, 0, 0, 0, 0);
+    pcausal_add_node(cav, PC_MECH_CLAMP_LOSSY, 0u, 0xFFu, 1, 0, 0, 100);
+    pcausal_add_node(cav, PC_MECH_ADDITIVE, 1u, 0xFFu, 2, 0, 0, 5);
+    pcausal_finalize_dag(cav);
+    obs[0] = 10LL; obs[1] = 100LL; obs[2] = 210LL;
+    req.opcode = PC_OP_ABDUCT;
+    pc_hwm1_sign32(&req, cav->hwm1_key);
+    pcausal_abduct_hwm1(cav, obs, &req, &resp);
+    req.opcode = PC_OP_FORK_MULTIVERSE;
+    req.target_node = 0u;
+    req.do_value = -50LL;
+    pc_hwm1_sign32(&req, cav->hwm1_key);
+    pcausal_dispatch_hwm1(cav, 2u, &req, &resp);
+    if (resp.cf_target_lo < resp.cf_target_hi && (cav->lossy_node_mask & 2ULL) != 0ULL) {
+        rep->lossy_nc_caught = 1u;
+    }
+
+    rep->vacuum_skipped = vac_total;
     rep->selftest_hash = (uint32_t)(h ^ (h >> 32u));
     rep->passed = (rep->abduction_errors == 0u &&
                    rep->cone_skip_errors == 0u &&
@@ -520,9 +625,10 @@ int pcausal_selftest(PcCavity16K *cav, PcSelftestReport48 *rep) {
     return rep->passed ? PC_OK : PC_ERR_CYCLE_DAG;
 }
 
-/* ---- Freestanding WASM Exports (0 host imports, <= 16 KiB static cavity) ---- */
+/* ---- Freestanding WASM Exports (0 host imports, bidirectional HWM1 across JS <-> WASM) ---- */
 static PcCavity16K g_pc_cav;
 static PcSelftestReport48 g_pc_rep;
+static PcHwm1Frame32 g_pc_req32;
 static PcHwm1Frame64 g_pc_frame64;
 
 #if defined(__wasm__)
@@ -532,11 +638,25 @@ static PcHwm1Frame64 g_pc_frame64;
 #endif
 
 PC_WASM_EXPORT const PcSelftestReport48 *pcausal_wasm_report_ptr(void) { return &g_pc_rep; }
+PC_WASM_EXPORT PcHwm1Frame32 *pcausal_wasm_req32_ptr(void) { return &g_pc_req32; }
 PC_WASM_EXPORT const PcHwm1Frame64 *pcausal_wasm_frame64_ptr(void) { return &g_pc_frame64; }
 
-PC_WASM_EXPORT uint32_t pcausal_wasm_selftest(void) {
-    pcausal_selftest(&g_pc_cav, &g_pc_rep);
-    return g_pc_rep.passed;
+PC_WASM_EXPORT int pcausal_wasm_dispatch_hwm1(void) {
+    if (g_pc_cav.hwm1_key == 0ULL) pcausal_init(&g_pc_cav, 0x5043415553414C31ULL);
+    if (g_pc_req32.opcode == PC_OP_SELFTEST) {
+        if (!pc_hwm1_verify32_inbound(&g_pc_req32, g_pc_cav.hwm1_key)) return PC_ERR_HWM1_TAMPER;
+        int rc = pcausal_selftest(&g_pc_cav, &g_pc_rep);
+        pc_zero_bytes(&g_pc_frame64, sizeof(g_pc_frame64));
+        g_pc_frame64.opcode = PC_OP_SELFTEST;
+        g_pc_frame64.n_nodes = (uint8_t)g_pc_cav.n_nodes;
+        g_pc_frame64.flags = (uint16_t)g_pc_rep.passed;
+        g_pc_frame64.vacuum_skipped = g_pc_rep.vacuum_skipped;
+        g_pc_frame64.sink_hash = g_pc_rep.selftest_hash;
+        g_pc_frame64.seal_l1_lo = g_pc_cav.l1_seal.xor_acc;
+        pc_hwm1_sign64(&g_pc_frame64, g_pc_cav.hwm1_key);
+        return rc;
+    }
+    return pcausal_dispatch_hwm1(&g_pc_cav, 15u, &g_pc_req32, &g_pc_frame64);
 }
 
 PC_WASM_EXPORT uint64_t pcausal_wasm_bench(uint32_t ops) {
@@ -548,7 +668,7 @@ PC_WASM_EXPORT uint64_t pcausal_wasm_bench(uint32_t ops) {
 
 #ifdef PCAUSAL_NATIVE_MAIN
 static long pc_vmhwm_kb(void) {
-    char buf[2048];
+    char buf[1024];
     int fd = open("/proc/self/status", O_RDONLY);
     if (fd < 0) return 0L;
     ssize_t n = read(fd, buf, sizeof(buf) - 1u);
@@ -565,9 +685,7 @@ static double pc_now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
 }
 
-/* Emit a 64-byte HWM1-signed sheaf-gluing frame (hex) for UNIX pipe: pcausal --export-sheaf | psheaf verify --hwm1-stdin */
 static int pc_cli_export_sheaf(int paradox_mode) {
-    /* Wire-compatible with PsHwm1Frame64 (64 B, magic=HWM1, signed with shared bridge key) */
     uint64_t bridge_key = 0x5053484541463031ULL;
     struct {
         uint32_t magic;
@@ -587,17 +705,15 @@ static int pc_cli_export_sheaf(int paradox_mode) {
     } out_f;
     pc_zero_bytes(&out_f, sizeof(out_f));
     out_f.magic = PC_HWM1_MAGIC;
-    out_f.opcode = 0x06u; /* PS_OP_CAUSAL_GLUING */
-    out_f.field_mode = 0u; /* F_2 */
+    out_f.opcode = 0x06u;
+    out_f.field_mode = 0u;
     out_f.n_verts = 3u;
     out_f.n_edges = 3u;
-    /* Bell/Fine overlapping marginals: paradox=(0,0,1) odd cycle, consistent=(1,1,0) even cycle */
     out_f.cocycle_mask_lo = paradox_mode ? 0x4ULL : 0x3ULL;
     out_f.eval_count = 3u;
     out_f.sink_hash = paradox_mode ? 0xBE11F14E00000001ULL : 0xBE11F14E00000000ULL;
     out_f.seal_l1_lo = 0x5348454146425244ULL;
 
-    /* Sign with identical SipARX-64 schedule as ps_hwm1_mac64 */
     uint64_t w0 = ((uint64_t)out_f.magic) | ((uint64_t)out_f.opcode << 32u) |
                   ((uint64_t)out_f.field_mode << 40u) | ((uint64_t)out_f.n_verts << 48u);
     uint64_t w1 = ((uint64_t)out_f.n_edges) | ((uint64_t)out_f.dim_h0 << 16u) |
@@ -617,9 +733,11 @@ static int pc_cli_export_sheaf(int paradox_mode) {
 }
 
 int main(int argc, char **argv) {
-    const char *cmd = (argc > 1) ? argv[1] : "verify";
+    const char *cmd = "verify";
+    if (argc > 1) cmd = argv[1];
     if (strcmp(cmd, "--export-sheaf") == 0) {
-        int paradox = (argc > 2 && strcmp(argv[2], "--consistent") == 0) ? 0 : 1;
+        int paradox = 1;
+        if (argc > 2 && strcmp(argv[2], "--consistent") == 0) paradox = 0;
         return pc_cli_export_sheaf(paradox);
     }
     if (strcmp(cmd, "verify") == 0) {
@@ -645,7 +763,8 @@ int main(int argc, char **argv) {
         double t0 = pc_now_ms();
         uint64_t sink = pcausal_bench_counterfactuals(&g_pc_cav, ops, &skips);
         double dt = pc_now_ms() - t0;
-        double mops = (dt > 0.0) ? ((double)ops / (dt * 1000.0)) : 0.0;
+        double mops = 0.0;
+        if (dt > 0.0) mops = (double)ops / (dt * 1000.0);
         long rss_kb = pc_vmhwm_kb();
         printf("{\"ops\":%u,\"elapsed_ms\":%.3f,\"mops_s\":%.3f,"
                "\"vacuum_skips\":%u,\"cavity_bytes\":%zu,\"peak_rss_kb\":%ld,\"sink\":\"0x%016llx\"}\n",

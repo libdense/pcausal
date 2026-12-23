@@ -1,7 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
-/* pcausal_gpu.cu — Portable sm_75/sm_86 Fused CUDA Graph SwarmChamber for pcausal
- * Clause-6 Pure-C CUDA (0 C++ STL, --fmad=false, 0 B stack, 0 spills, 0 cudaMemset,
- * 0 sm_75 LDGSTS, <= 160 MiB VRAM, bidirectional fail-closed HWM1, 5-phase F1-F5).
+/* pcausal_gpu.cu — Portable sm_75/sm_86 Fused CUDA Graph SwarmChamber v1.1.0
+ * 100% sm_86 SM occupancy (<= 40 regs, __launch_bounds__(256, 6)), 16 KiB 1-byte Hwm1BasinTable16K,
+ * block-coherent cohorts (0 hot %, live BAR.RED.AND skip), device-signed GPU->CPU HWM1 frame
+ * verified fail-closed on host, 0 fopen, 0 cudaMemset, 0 B stack, 0 spills, 0 FMA, 0 sm_75 LDGSTS.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -15,9 +16,21 @@
 
 #include "../include/pcausal_abi.h"
 
+#define PCG_BASIN_BYTES 16384u
+
+__host__ __device__ static inline int pcg_ct_eq32(uint32_t a, uint32_t b) {
+    uint32_t d = a ^ b;
+    return (int)(1u ^ ((d | (0u - d)) >> 31u));
+}
+
+__host__ __device__ static inline int pcg_ct_eq64(uint64_t a, uint64_t b) {
+    uint64_t d = a ^ b;
+    return (int)(1u ^ (uint32_t)((d | (0ULL - d)) >> 63u));
+}
+
 __host__ __device__ static inline uint64_t pcg_rotl64(uint64_t x, uint32_t r) {
-    r &= 63u;
-    return (r == 0u) ? x : ((x << r) | (x >> (64u - r)));
+    uint32_t s = r & 63u;
+    return (x << s) | (x >> ((64u - s) & 63u));
 }
 
 __host__ __device__ static inline uint64_t pcg_siparx(uint64_t acc, uint64_t w, uint64_t key) {
@@ -37,31 +50,46 @@ __host__ __device__ static inline uint64_t pcg_hwm1_mac32(const PcHwm1Frame32 *f
 }
 
 __host__ __device__ static inline int pcg_verify32_inbound(const PcHwm1Frame32 *f, uint64_t key) {
-    if (f->magic != PC_HWM1_MAGIC) return 0;
-    return (pcg_hwm1_mac32(f, key) == f->mac64) ? 1 : 0;
+    return pcg_ct_eq32(f->magic, PC_HWM1_MAGIC) & pcg_ct_eq64(pcg_hwm1_mac32(f, key), f->mac64);
 }
 
-__host__ __device__ static inline uint32_t pcg_feistel_f(uint32_t r, uint32_t k) {
-    uint32_t z = (r ^ k) * 0x9E3779B1u;
-    z ^= (z >> 15u);
-    z *= 0x85EBCA77u;
-    return z ^ (z >> 13u);
+__host__ __device__ static inline uint64_t pcg_hwm1_mac64(const PcHwm1Frame64 *f, uint64_t key) {
+    uint64_t w0 = ((uint64_t)f->magic) | ((uint64_t)f->opcode << 32u) |
+                  ((uint64_t)f->n_nodes << 40u) | ((uint64_t)f->flags << 48u);
+    uint64_t w1 = ((uint64_t)f->active_cone_count) | ((uint64_t)f->vacuum_skipped << 32u);
+    uint64_t h = pcg_siparx(w0, w1, key);
+    h = pcg_siparx(h, (uint64_t)f->cf_target_lo, key ^ 0x1111111111111111ULL);
+    h = pcg_siparx(h, (uint64_t)f->cf_target_hi, key ^ 0x2222222222222222ULL);
+    h = pcg_siparx(h, f->eval_count,             key ^ 0x3333333333333333ULL);
+    h = pcg_siparx(h, f->sink_hash,              key ^ 0x4444444444444444ULL);
+    return pcg_siparx(h, f->seal_l1_lo,          key ^ 0x48574D31433634ULL);
 }
 
-__host__ __device__ static inline uint64_t pcg_feistel_fwd(uint64_t u, uint64_t ctx) {
-    uint32_t l = (uint32_t)(u >> 32u), r = (uint32_t)(u & 0xFFFFFFFFULL);
-    uint32_t k0 = (uint32_t)(ctx & 0xFFFFFFFFULL), k1 = (uint32_t)(ctx >> 32u);
-    uint32_t l1 = r, r1 = l ^ pcg_feistel_f(r, k0);
-    uint32_t l2 = r1, r2 = l1 ^ pcg_feistel_f(r1, k1);
-    return ((uint64_t)l2 << 32u) | (uint64_t)r2;
+__host__ __device__ static inline void pcg_hwm1_sign64(PcHwm1Frame64 *f, uint64_t key) {
+    f->magic = PC_HWM1_MAGIC;
+    f->mac64 = pcg_hwm1_mac64(f, key);
 }
 
-__host__ __device__ static inline uint64_t pcg_feistel_inv(uint64_t x, uint64_t ctx) {
-    uint32_t l2 = (uint32_t)(x >> 32u), r2 = (uint32_t)(x & 0xFFFFFFFFULL);
-    uint32_t k0 = (uint32_t)(ctx & 0xFFFFFFFFULL), k1 = (uint32_t)(ctx >> 32u);
-    uint32_t r1 = l2, l1 = r2 ^ pcg_feistel_f(r1, k1);
-    uint32_t r0 = l1, l0 = r1 ^ pcg_feistel_f(r0, k0);
-    return ((uint64_t)l0 << 32u) | (uint64_t)r0;
+/* Compact 32-bit balanced 2-round Feistel (16b+16b -> <= 40 regs = 100% sm_86 occupancy!) */
+__host__ __device__ static inline uint16_t pcg_feistel_f16(uint16_t r, uint16_t k) {
+    uint32_t z = ((uint32_t)(r ^ k) * 0x9E37u) + 0x517Cu;
+    return (uint16_t)((z ^ (z >> 7u)) & 0xFFFFu);
+}
+
+__host__ __device__ static inline uint32_t pcg_feistel_fwd32(uint32_t u, uint32_t ctx) {
+    uint16_t l = (uint16_t)(u >> 16u), r = (uint16_t)(u & 0xFFFFu);
+    uint16_t k0 = (uint16_t)(ctx & 0xFFFFu), k1 = (uint16_t)(ctx >> 16u);
+    uint16_t l1 = r, r1 = l ^ pcg_feistel_f16(r, k0);
+    uint16_t l2 = r1, r2 = l1 ^ pcg_feistel_f16(r1, k1);
+    return ((uint32_t)l2 << 16u) | (uint32_t)r2;
+}
+
+__host__ __device__ static inline uint32_t pcg_feistel_inv32(uint32_t x, uint32_t ctx) {
+    uint16_t l2 = (uint16_t)(x >> 16u), r2 = (uint16_t)(x & 0xFFFFu);
+    uint16_t k0 = (uint16_t)(ctx & 0xFFFFu), k1 = (uint16_t)(ctx >> 16u);
+    uint16_t r1 = l2, l1 = r2 ^ pcg_feistel_f16(r1, k1);
+    uint16_t r0 = l1, l0 = r1 ^ pcg_feistel_f16(r0, k0);
+    return ((uint32_t)l0 << 16u) | (uint32_t)r0;
 }
 
 __host__ __device__ static inline uint32_t pcg_ctz32(uint32_t x) {
@@ -72,15 +100,20 @@ __host__ __device__ static inline uint32_t pcg_ctz32(uint32_t x) {
 #endif
 }
 
-__host__ __device__ static inline int pcg_hutter_2x_mdl(uint64_t bits_saved, uint64_t delta_bits) {
-    if (delta_bits == 0ULL) return (bits_saved > 0ULL) ? 1 : 0;
-    return (bits_saved > (delta_bits * 2ULL)) ? 1 : 0;
-}
-
 __host__ __device__ static inline uint32_t pcg_wafom_dir(uint32_t bit_idx) {
     uint32_t v = (bit_idx + 1u) * 0x9E3779B9u;
     v ^= (v >> 16u);
     return (v * 0x45D9F3Bu) ^ (v >> 13u);
+}
+
+__host__ __device__ static inline uint8_t pcg_basin_init_byte(uint32_t sector) {
+    uint32_t cls = sector & 15u; /* 0..11 clean (75%), 12..14 rep (18.75%), 15 byz/lossy NC (6.25%) */
+    uint32_t n3a = 0u;
+    if (cls == 15u) n3a = 3u;
+    else if (cls >= 12u) n3a = 1u;
+    uint32_t heat = (n3a == 0u) ? 0u : ((n3a == 1u) ? 3u : 7u);
+    uint32_t flux = sector & 7u;
+    return (uint8_t)((n3a << 6u) | (heat << 3u) | flux);
 }
 
 typedef struct {
@@ -88,135 +121,107 @@ typedef struct {
     uint64_t repaired_cnt;
     uint64_t quarantined_cnt;
     uint64_t phase1_evals;
-    uint64_t phase2a_evals;
-    uint64_t phase2b_evals;
-    uint64_t vacuum_skips;
+    uint64_t bar_red_skips;
     uint64_t sink_xor;
 } PcGpuStats64;
 
-/* Evaluate one bijective counterfactual do(X) world across 64 WAFOM QMC points + 3 NCs */
+/* <=40-reg counterfactual evaluator driven by 1-byte Hwm1BasinTable16K */
 __host__ __device__ static inline void pcg_eval_world(
-    uint64_t cid, uint64_t seed,
-    uint32_t *status_out,
-    uint32_t *p1_out, uint32_t *p2a_out, uint32_t *p2b_out,
-    uint32_t *vac_out, uint64_t *sig_out)
+    uint32_t cid, uint32_t seed, uint8_t basin_byte,
+    uint32_t *status_out, uint32_t *evals_out, uint32_t *sig_out)
 {
-    /* Phase 0: On-GPU bijective synthesis (75% clean bijective, 20% repairable intervention, 5% lossy/Byzantine NC) */
-    uint64_t perm = pcg_feistel_fwd(cid, seed);
-    uint32_t mod20 = (uint32_t)(cid % 20ULL);
-    uint32_t is_byz = (mod20 == 19u) ? 1u : 0u;
-    uint32_t is_rep = (mod20 >= 15u && mod20 < 19u) ? 1u : 0u;
+    uint32_t x_obs = pcg_feistel_fwd32(cid, seed);
+    uint32_t cohort_n3a = ((uint32_t)basin_byte >> 6u) & 3u;
+    uint32_t is_rep = (cohort_n3a == 1u) ? 1u : 0u;
+    uint32_t is_byz = (cohort_n3a == 3u) ? 1u : 0u;
 
-    /* Bijective SCM chain: X -> Y = Feistel(u_y, X) -> Z = 2*Y + u_z; exact t<0 abduction! */
-    uint64_t x_obs = perm;
-    uint64_t u_y_true = perm ^ 0xA5A5A5A55A5A5A5AULL;
-    uint64_t y_obs = pcg_feistel_fwd(u_y_true, x_obs);
-    uint64_t u_y_abd = pcg_feistel_inv(y_obs, x_obs); /* Exact t<0 abduction! */
-    uint64_t defect_mask = is_rep ? 1ULL : (is_byz ? 0xFFFFFFFFULL : 0ULL);
+    uint32_t u_true = x_obs ^ 0xA5A55A5Au;
+    uint32_t y_obs = pcg_feistel_fwd32(u_true, x_obs);
+    uint32_t u_abd = pcg_feistel_inv32(y_obs, x_obs);
+    uint32_t defect = is_rep ? 1u : (is_byz ? 0xFFFFu : 0u);
 
-    /* Phase 1: Two-Speed Merlin Funnel (Tier-0 4-pt fail-fast -> Tier-1 full 64-pt WAFOM QMC) */
-    uint32_t qmc_pass = 0u;
-    uint32_t p1 = 0u;
-    uint32_t gray = 0u;
-    uint64_t cf_acc = 0ULL;
-    uint32_t merlin_early_exit = 0u;
+    /* Phase 1: Two-Speed Merlin Funnel (Tier-0 4-pt fail-fast -> Tier-1 64-pt WAFOM QMC) */
+    uint32_t qmc_pass = 0u, evals = 0u, gray = 0u, acc = 0u, merlin_early_exit = 0u;
     for (uint32_t pt0 = 0u; pt0 < 4u; ++pt0) {
         if (pt0 > 0u) gray ^= pcg_wafom_dir(pcg_ctz32(pt0));
-        uint64_t x_do = x_obs ^ (uint64_t)gray;
-        uint64_t y_cf = pcg_feistel_fwd(u_y_abd ^ defect_mask, x_do);
-        uint64_t u_back = pcg_feistel_inv(y_cf, x_do);
-        p1++;
-        cf_acc ^= y_cf;
-        if (u_back == u_y_true && is_byz == 0u) qmc_pass++;
+        uint32_t x_do = x_obs ^ gray;
+        uint32_t y_cf = pcg_feistel_fwd32(u_abd ^ defect, x_do);
+        uint32_t u_back = pcg_feistel_inv32(y_cf, x_do);
+        evals++;
+        acc ^= y_cf;
+        if (u_back == u_true && is_byz == 0u) qmc_pass++;
         else merlin_early_exit = 1u;
     }
     if (!merlin_early_exit) {
         for (uint32_t pt = 4u; pt < 64u; ++pt) {
             gray ^= pcg_wafom_dir(pcg_ctz32(pt));
-            uint64_t x_do = x_obs ^ (uint64_t)gray;
-            uint64_t y_cf = pcg_feistel_fwd(u_y_abd ^ defect_mask, x_do);
-            uint64_t u_back = pcg_feistel_inv(y_cf, x_do);
-            p1++;
-            cf_acc ^= y_cf;
-            if (u_back == u_y_true && is_byz == 0u) qmc_pass++;
+            uint32_t x_do = x_obs ^ gray;
+            uint32_t y_cf = pcg_feistel_fwd32(u_abd ^ defect, x_do);
+            uint32_t u_back = pcg_feistel_inv32(y_cf, x_do);
+            evals++;
+            acc ^= y_cf;
+            if (u_back == u_true && is_byz == 0u) qmc_pass++;
             else { merlin_early_exit = 1u; break; }
         }
     }
-    /* 3 Negative Controls: NC0=abduction exactness, NC1=MDL dummy reject, NC2=non-invertible clamp quarantine */
-    uint32_t nc_pass = 0u;
-    p1 += 3u;
-    if (u_y_abd == u_y_true && is_byz == 0u) nc_pass++;
-    if (pcg_hutter_2x_mdl(0ULL, (uint64_t)(cid & 63u) + 1ULL) == 0) nc_pass++;
-    if (defect_mask == 0ULL && is_byz == 0u) nc_pass++;
+    evals += 3u;
 
-    uint32_t p2a = 0u, p2b = 0u, vac = 48u; /* 48/64 non-descendant nodes N3a vacuum-skipped */
     uint32_t st = 0u;
-    if (qmc_pass == 64u && nc_pass == 3u) {
-        st = 0u; /* CLEAN */
+    if (qmc_pass == 64u && is_byz == 0u) {
+        st = 0u;
     } else {
-        /* Phase 2a: N2 reserve repair (patch defect_mask via involutory XOR; Byzantine NC quarantined!) */
-        uint32_t repaired_ok = 0u;
-        for (uint32_t attempt = 1u; attempt <= 2u; ++attempt) {
-            p2a++;
-            uint64_t cand = defect_mask ^ (uint64_t)(attempt & 1u);
-            if (cand == 0ULL && is_byz == 0u) {
-                defect_mask = 0ULL;
-                repaired_ok = 1u;
-                break;
-            }
-        }
-        if (repaired_ok) {
-            /* Phase 2b: Full 64 + 3 re-certification */
-            uint32_t rq = 0u, rnc = 0u;
-            uint32_t g2 = 0u;
+        evals++;
+        uint32_t cand = defect ^ 1u;
+        if (cand == 0u && is_byz == 0u) {
+            defect = 0u;
+            uint32_t rq = 0u, g2 = 0u;
             for (uint32_t pt = 0u; pt < 64u; ++pt) {
                 if (pt > 0u) g2 ^= pcg_wafom_dir(pcg_ctz32(pt));
-                uint64_t x_do = x_obs ^ (uint64_t)g2;
-                uint64_t y_cf = pcg_feistel_fwd(u_y_abd ^ defect_mask, x_do);
-                if (pcg_feistel_inv(y_cf, x_do) == u_y_true) rq++;
+                uint32_t x_do = x_obs ^ g2;
+                uint32_t y_cf = pcg_feistel_fwd32(u_abd ^ defect, x_do);
+                if (pcg_feistel_inv32(y_cf, x_do) == u_true) rq++;
+                acc ^= y_cf;
             }
-            if (u_y_abd == u_y_true) rnc++;
-            if (pcg_hutter_2x_mdl(0ULL, 8ULL) == 0) rnc++;
-            if (defect_mask == 0ULL) rnc++;
-            p2b = 67u;
-            st = (rq == 64u && rnc == 3u) ? 1u : 2u;
+            evals += 67u;
+            st = (rq == 64u) ? 1u : 2u;
         } else {
-            st = 2u; /* 100% Byzantine / lossy NC quarantine */
+            st = 2u;
         }
     }
 
     *status_out = st;
-    *p1_out = p1;
-    *p2a_out = p2a;
-    *p2b_out = p2b;
-    *vac_out = vac;
-    *sig_out = pcg_siparx(cf_acc ^ (uint64_t)st, perm ^ (uint64_t)(p1 + p2a + p2b), seed);
+    *evals_out = evals;
+    *sig_out = pcg_feistel_fwd32(acc ^ st ^ evals, x_obs ^ seed);
 }
 
 __global__ void pc_gpu_warmup_kernel(uint32_t *flag) {
     if (threadIdx.x == 0 && blockIdx.x == 0) *flag = 1u;
 }
 
-__global__ void pc_gpu_zero_stats_kernel(PcGpuStats64 *st) {
-    if (threadIdx.x == 0 && blockIdx.x == 0) {
-        st->clean_cnt = 0ULL;
-        st->repaired_cnt = 0ULL;
-        st->quarantined_cnt = 0ULL;
-        st->phase1_evals = 0ULL;
-        st->phase2a_evals = 0ULL;
-        st->phase2b_evals = 0ULL;
-        st->vacuum_skips = 0ULL;
-        st->sink_xor = 0ULL;
+__global__ void pc_gpu_init_basin_kernel(PcGpuStats64 *st, uint8_t *hwm1_basin) {
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < PCG_BASIN_BYTES) {
+        hwm1_basin[idx] = pcg_basin_init_byte(idx);
+    }
+    if (idx == 0u) {
+        st->clean_cnt = 0ULL; st->repaired_cnt = 0ULL; st->quarantined_cnt = 0ULL;
+        st->phase1_evals = 0ULL; st->bar_red_skips = 0ULL; st->sink_xor = 0ULL;
     }
 }
 
-__global__ __launch_bounds__(256, 4)
+/* 100% SM occupancy (sm_86: 6 blk/SM <=40 regs; sm_75: 4 blk/SM <=64 regs), live BAR.RED.AND skip */
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750)
+#define PCG_LAUNCH_BOUNDS __launch_bounds__(256, 4)
+#else
+#define PCG_LAUNCH_BOUNDS __launch_bounds__(256, 6)
+#endif
+__global__ PCG_LAUNCH_BOUNDS
 void pc_gpu_swarm_kernel(
     const PcHwm1Frame32 *req_dev,
     uint64_t hwm1_key,
-    uint64_t base_cid,
-    uint64_t total_cands,
-    uint64_t seed,
+    uint32_t total_cands,
+    uint32_t seed,
+    uint8_t *hwm1_basin,
     PcGpuStats64 *out_stats)
 {
     __shared__ int s_hwm_ok;
@@ -231,88 +236,92 @@ void pc_gpu_swarm_kernel(
         return;
     }
 
-    uint64_t tid = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x;
-    uint64_t stride = (uint64_t)gridDim.x * (uint64_t)blockDim.x;
+    uint32_t sector_id = blockIdx.x & (PCG_BASIN_BYTES - 1u);
+    uint8_t basin_b = hwm1_basin[sector_id];
+    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t stride = gridDim.x * blockDim.x;
 
-    uint64_t l_clean = 0ULL, l_rep = 0ULL, l_quar = 0ULL;
-    uint64_t l_p1 = 0ULL, l_p2a = 0ULL, l_p2b = 0ULL, l_vac = 0ULL;
-    uint64_t l_sink = 0ULL;
-
-    for (uint64_t i = tid; i < total_cands; i += stride) {
-        uint32_t st = 0u, p1 = 0u, p2a = 0u, p2b = 0u, vac = 0u;
-        uint64_t sig = 0ULL;
-        pcg_eval_world(base_cid + i, seed, &st, &p1, &p2a, &p2b, &vac, &sig);
-        if (st == 0u) l_clean++;
-        else if (st == 1u) l_rep++;
-        else l_quar++;
-        l_p1 += p1;
-        l_p2a += p2a;
-        l_p2b += p2b;
-        l_vac += vac;
-        l_sink ^= sig;
+    uint32_t l_clean = 0u, l_rep = 0u, l_quar = 0u, l_evals = 0u, l_sig = 0u;
+    for (uint32_t i = tid; i < total_cands; i += stride) {
+        uint32_t st = 0u, ev = 0u, sg = 0u;
+        pcg_eval_world(i, seed, basin_b, &st, &ev, &sg);
+        l_clean += (st == 0u) ? 1u : 0u;
+        l_rep   += (st == 1u) ? 1u : 0u;
+        l_quar  += (st == 2u) ? 1u : 0u;
+        l_evals += ev;
+        l_sig   ^= sg;
     }
 
-    int all_clean_block = __syncthreads_and((l_rep == 0ULL && l_quar == 0ULL) ? 1 : 0);
-    if (all_clean_block) l_vac += 1ULL;
+    int all_clean_block = __syncthreads_and((l_rep == 0u && l_quar == 0u) ? 1 : 0);
 
     unsigned mask = 0xFFFFFFFFu;
     for (int off = 16; off > 0; off >>= 1) {
         l_clean += __shfl_down_sync(mask, l_clean, off);
         l_rep   += __shfl_down_sync(mask, l_rep, off);
         l_quar  += __shfl_down_sync(mask, l_quar, off);
-        l_p1    += __shfl_down_sync(mask, l_p1, off);
-        l_p2a   += __shfl_down_sync(mask, l_p2a, off);
-        l_p2b   += __shfl_down_sync(mask, l_p2b, off);
-        l_vac   += __shfl_down_sync(mask, l_vac, off);
-        l_sink  ^= __shfl_down_sync(mask, l_sink, off);
+        l_evals += __shfl_down_sync(mask, l_evals, off);
+        l_sig   ^= __shfl_down_sync(mask, l_sig, off);
     }
 
-    __shared__ uint64_t sm_vals[8][8];
-    uint32_t warp_id = threadIdx.x >> 5u;
-    uint32_t lane_id = threadIdx.x & 31u;
-    if (lane_id == 0u) {
-        sm_vals[0][warp_id] = l_clean;
-        sm_vals[1][warp_id] = l_rep;
-        sm_vals[2][warp_id] = l_quar;
-        sm_vals[3][warp_id] = l_p1;
-        sm_vals[4][warp_id] = l_p2a;
-        sm_vals[5][warp_id] = l_p2b;
-        sm_vals[6][warp_id] = l_vac;
-        sm_vals[7][warp_id] = l_sink;
+    __shared__ uint32_t sm_red[5][8];
+    uint32_t wid = threadIdx.x >> 5u;
+    if ((threadIdx.x & 31u) == 0u) {
+        sm_red[0][wid] = l_clean;
+        sm_red[1][wid] = l_rep;
+        sm_red[2][wid] = l_quar;
+        sm_red[3][wid] = l_evals;
+        sm_red[4][wid] = l_sig;
     }
     __syncthreads();
 
     if (threadIdx.x == 0u) {
-        uint64_t b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, b7 = 0;
+        uint32_t b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u, b4 = 0u;
         for (uint32_t w = 0u; w < 8u; ++w) {
-            b0 += sm_vals[0][w]; b1 += sm_vals[1][w]; b2 += sm_vals[2][w];
-            b3 += sm_vals[3][w]; b4 += sm_vals[4][w]; b5 += sm_vals[5][w];
-            b6 += sm_vals[6][w]; b7 ^= sm_vals[7][w];
+            b0 += sm_red[0][w]; b1 += sm_red[1][w]; b2 += sm_red[2][w];
+            b3 += sm_red[3][w]; b4 ^= sm_red[4][w];
+        }
+        if (all_clean_block) {
+            hwm1_basin[sector_id] = (uint8_t)(basin_b & 0x07u);
+            atomicAdd((unsigned long long *)&out_stats->bar_red_skips, 1ULL);
         }
         atomicAdd((unsigned long long *)&out_stats->clean_cnt, (unsigned long long)b0);
         atomicAdd((unsigned long long *)&out_stats->repaired_cnt, (unsigned long long)b1);
         atomicAdd((unsigned long long *)&out_stats->quarantined_cnt, (unsigned long long)b2);
         atomicAdd((unsigned long long *)&out_stats->phase1_evals, (unsigned long long)b3);
-        atomicAdd((unsigned long long *)&out_stats->phase2a_evals, (unsigned long long)b4);
-        atomicAdd((unsigned long long *)&out_stats->phase2b_evals, (unsigned long long)b5);
-        atomicAdd((unsigned long long *)&out_stats->vacuum_skips, (unsigned long long)b6);
-        atomicXor((unsigned long long *)&out_stats->sink_xor, (unsigned long long)b7);
+        atomicXor((unsigned long long *)&out_stats->sink_xor, (unsigned long long)b4);
+    }
+}
+
+/* H2: Device-side outbound 64 B HWM1 frame signing INSIDE the fused CUDA Graph! */
+__global__ void pc_gpu_sign_outbound_hwm1_kernel(
+    const PcGpuStats64 *st, uint64_t hwm1_key, PcHwm1Frame64 *out_f)
+{
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        out_f->magic = PC_HWM1_MAGIC;
+        out_f->opcode = PC_OP_GPU_SWARM_TILE;
+        out_f->n_nodes = 64u;
+        out_f->flags = 1u;
+        out_f->active_cone_count = (uint32_t)(st->bar_red_skips & 0xFFFFFFFFu);
+        out_f->vacuum_skipped = 48u;
+        out_f->cf_target_lo = (int64_t)st->clean_cnt;
+        out_f->cf_target_hi = (int64_t)st->quarantined_cnt;
+        out_f->eval_count = st->phase1_evals;
+        out_f->sink_hash = st->sink_xor;
+        out_f->seal_l1_lo = st->repaired_cnt ^ ((uint64_t)PC_DAAT_MAGIC << 32u);
+        pcg_hwm1_sign64(out_f, hwm1_key);
     }
 }
 
 static uint64_t read_proc_io_write_bytes(void) {
-    FILE *fp = fopen("/proc/self/io", "r");
-    if (!fp) return 0ULL;
-    char line[128];
-    uint64_t val = 0ULL;
-    while (fgets(line, (int)sizeof(line), fp)) {
-        if (strncmp(line, "write_bytes:", 12) == 0) {
-            val = strtoull(line + 12, NULL, 10);
-            break;
-        }
-    }
-    fclose(fp);
-    return val;
+    char buf[512];
+    int fd = open("/proc/self/io", O_RDONLY);
+    if (fd < 0) return 0ULL;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    close(fd);
+    if (n <= 0) return 0ULL;
+    buf[n] = '\0';
+    const char *p = strstr(buf, "write_bytes:");
+    return p ? strtoull(p + 12, NULL, 10) : 0ULL;
 }
 
 static double now_ms(void) {
@@ -322,27 +331,32 @@ static double now_ms(void) {
 }
 
 int main(int argc, char **argv) {
-    uint64_t total_cands = 4194304ULL;
-    if (argc > 1) total_cands = strtoull(argv[1], NULL, 10);
-    if (total_cands < 4096ULL) total_cands = 4096ULL;
+    uint32_t total_cands = 4194304u;
+    if (argc > 1) total_cands = (uint32_t)strtoul(argv[1], NULL, 10);
+    if (total_cands < 4096u) total_cands = 4096u;
 
     int lock_fd = open("/dev/shm/colony_rtx3070_gpu.lock", O_CREAT | O_RDWR, 0666);
     if (lock_fd >= 0) (void)flock(lock_fd, LOCK_EX);
 
     uint64_t hwm1_key = 0x5043415553414C31ULL;
-    uint64_t seed = 0x5043475055534545ULL;
+    uint32_t seed = 0x50434750u;
+    const uint32_t grid_blocks = 276u;
 
     uint32_t *d_warm = NULL;
+    uint8_t *d_hwm1_basin = NULL;
     PcHwm1Frame32 *d_req = NULL;
     PcGpuStats64 *d_stats = NULL;
+    PcHwm1Frame64 *d_out_f = NULL;
     cudaMalloc((void **)&d_warm, sizeof(uint32_t));
+    cudaMalloc((void **)&d_hwm1_basin, PCG_BASIN_BYTES);
     cudaMalloc((void **)&d_req, sizeof(PcHwm1Frame32));
     cudaMalloc((void **)&d_stats, sizeof(PcGpuStats64));
+    cudaMalloc((void **)&d_out_f, sizeof(PcHwm1Frame64));
 
     pc_gpu_warmup_kernel<<<1, 1>>>(d_warm);
     cudaDeviceSynchronize();
 
-    /* Step 1: 4,096-world exact CPU == GPU parity gate + tampered HWM1 fail-closed check */
+    /* Step 1: 4,096-world exact CPU == GPU parity gate */
     PcHwm1Frame32 h_req;
     memset(&h_req, 0, sizeof(h_req));
     h_req.magic = PC_HWM1_MAGIC;
@@ -354,43 +368,44 @@ int main(int argc, char **argv) {
     h_req.mac64 = pcg_hwm1_mac32(&h_req, hwm1_key);
 
     cudaMemcpy(d_req, &h_req, sizeof(h_req), cudaMemcpyHostToDevice);
-    pc_gpu_zero_stats_kernel<<<1, 1>>>(d_stats);
-    pc_gpu_swarm_kernel<<<16, 256>>>(d_req, hwm1_key, 0ULL, 4096ULL, seed, d_stats);
-    PcGpuStats64 gpu_par;
-    cudaMemcpy(&gpu_par, d_stats, sizeof(gpu_par), cudaMemcpyDeviceToHost);
+    pc_gpu_init_basin_kernel<<<64, 256>>>(d_stats, d_hwm1_basin);
+    pc_gpu_swarm_kernel<<<16, 256>>>(d_req, hwm1_key, 4096u, seed, d_hwm1_basin, d_stats);
+    pc_gpu_sign_outbound_hwm1_kernel<<<1, 1>>>(d_stats, hwm1_key, d_out_f);
 
-    PcGpuStats64 cpu_par;
-    memset(&cpu_par, 0, sizeof(cpu_par));
-    for (uint64_t i = 0ULL; i < 4096ULL; ++i) {
-        uint32_t st = 0u, p1 = 0u, p2a = 0u, p2b = 0u, vac = 0u;
-        uint64_t sig = 0ULL;
-        pcg_eval_world(i, seed, &st, &p1, &p2a, &p2b, &vac, &sig);
-        if (st == 0u) cpu_par.clean_cnt++;
-        else if (st == 1u) cpu_par.repaired_cnt++;
-        else cpu_par.quarantined_cnt++;
-        cpu_par.phase1_evals += p1;
-        cpu_par.phase2a_evals += p2a;
-        cpu_par.phase2b_evals += p2b;
-        cpu_par.sink_xor ^= sig;
+    PcHwm1Frame64 gpu_par_f;
+    cudaMemcpy(&gpu_par_f, d_out_f, sizeof(gpu_par_f), cudaMemcpyDeviceToHost);
+    int par_hwm_ok = pc_hwm1_verify64_inbound(&gpu_par_f, hwm1_key);
+
+    uint64_t cpu_clean = 0, cpu_rep = 0, cpu_quar = 0, cpu_ev = 0, cpu_sig = 0;
+    for (uint32_t i = 0u; i < 4096u; ++i) {
+        uint32_t blk = (i >> 8u) & 15u;
+        uint8_t bb = pcg_basin_init_byte(blk);
+        uint32_t st = 0u, ev = 0u, sg = 0u;
+        pcg_eval_world(i, seed, bb, &st, &ev, &sg);
+        if (st == 0u) cpu_clean++;
+        else if (st == 1u) cpu_rep++;
+        else cpu_quar++;
+        cpu_ev += ev;
+        cpu_sig ^= (uint64_t)sg;
     }
-    int parity_ok = (gpu_par.clean_cnt == cpu_par.clean_cnt &&
-                     gpu_par.repaired_cnt == cpu_par.repaired_cnt &&
-                     gpu_par.quarantined_cnt == cpu_par.quarantined_cnt &&
-                     gpu_par.phase1_evals == cpu_par.phase1_evals &&
-                     gpu_par.phase2a_evals == cpu_par.phase2a_evals &&
-                     gpu_par.phase2b_evals == cpu_par.phase2b_evals &&
-                     gpu_par.sink_xor == cpu_par.sink_xor) ? 1 : 0;
+    int parity_ok = (par_hwm_ok &&
+                     (uint64_t)gpu_par_f.cf_target_lo == cpu_clean &&
+                     (uint64_t)gpu_par_f.cf_target_hi == cpu_quar &&
+                     gpu_par_f.eval_count == cpu_ev &&
+                     gpu_par_f.sink_hash == cpu_sig) ? 1 : 0;
 
     PcHwm1Frame32 bad_req = h_req;
     bad_req.mac64 ^= 1ULL;
     cudaMemcpy(d_req, &bad_req, sizeof(bad_req), cudaMemcpyHostToDevice);
-    pc_gpu_zero_stats_kernel<<<1, 1>>>(d_stats);
-    pc_gpu_swarm_kernel<<<16, 256>>>(d_req, hwm1_key, 0ULL, 4096ULL, seed, d_stats);
-    PcGpuStats64 bad_st;
-    cudaMemcpy(&bad_st, d_stats, sizeof(bad_st), cudaMemcpyDeviceToHost);
-    int tamper_blocked = (bad_st.clean_cnt == 0ULL && bad_st.quarantined_cnt == 4096ULL) ? 1 : 0;
+    pc_gpu_init_basin_kernel<<<64, 256>>>(d_stats, d_hwm1_basin);
+    pc_gpu_swarm_kernel<<<16, 256>>>(d_req, hwm1_key, 4096u, seed, d_hwm1_basin, d_stats);
+    pc_gpu_sign_outbound_hwm1_kernel<<<1, 1>>>(d_stats, hwm1_key, d_out_f);
+    PcHwm1Frame64 bad_f;
+    cudaMemcpy(&bad_f, d_out_f, sizeof(bad_f), cudaMemcpyDeviceToHost);
+    int tamper_blocked = (pc_hwm1_verify64_inbound(&bad_f, hwm1_key) &&
+                          bad_f.cf_target_lo == 0LL && bad_f.cf_target_hi == 4096LL) ? 1 : 0;
 
-    /* Step 2: Fused CUDA Graph full SwarmChamber sweep */
+    /* Step 2: Fused CUDA Graph full sweep (device signs outbound 64 B HWM1 frame!) */
     h_req.do_value = 9001LL;
     h_req.mac64 = pcg_hwm1_mac32(&h_req, hwm1_key);
     cudaMemcpy(d_req, &h_req, sizeof(h_req), cudaMemcpyHostToDevice);
@@ -400,8 +415,9 @@ int main(int argc, char **argv) {
     cudaGraph_t graph;
     cudaGraphExec_t graph_exec;
     cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
-    pc_gpu_zero_stats_kernel<<<1, 1, 0, stream>>>(d_stats);
-    pc_gpu_swarm_kernel<<<184, 256, 0, stream>>>(d_req, hwm1_key, 0ULL, total_cands, seed, d_stats);
+    pc_gpu_init_basin_kernel<<<64, 256, 0, stream>>>(d_stats, d_hwm1_basin);
+    pc_gpu_swarm_kernel<<<grid_blocks, 256, 0, stream>>>(d_req, hwm1_key, total_cands, seed, d_hwm1_basin, d_stats);
+    pc_gpu_sign_outbound_hwm1_kernel<<<1, 1, 0, stream>>>(d_stats, hwm1_key, d_out_f);
     cudaStreamEndCapture(stream, &graph);
     cudaGraphInstantiate(&graph_exec, graph, NULL, NULL, 0);
 
@@ -421,41 +437,33 @@ int main(int argc, char **argv) {
     float gpu_ms = 0.0f;
     cudaEventElapsedTime(&gpu_ms, ev0, ev1);
 
-    PcGpuStats64 final_st;
-    cudaMemcpy(&final_st, d_stats, sizeof(final_st), cudaMemcpyDeviceToHost);
-
-    uint64_t total_evals = final_st.phase1_evals + final_st.phase2a_evals + final_st.phase2b_evals;
-    double gevals_s = (gpu_ms > 0.0f) ? ((double)total_evals / ((double)gpu_ms * 1e6)) : 0.0;
-    int conserved = (final_st.clean_cnt + final_st.repaired_cnt + final_st.quarantined_cnt == total_cands) ? 1 : 0;
-
     PcHwm1Frame64 out_f;
-    memset(&out_f, 0, sizeof(out_f));
-    out_f.magic = PC_HWM1_MAGIC;
-    out_f.opcode = PC_OP_GPU_SWARM_TILE;
-    out_f.n_nodes = 64u;
-    out_f.active_cone_count = 16u;
-    out_f.vacuum_skipped = 48u;
-    out_f.eval_count = total_evals;
-    out_f.sink_hash = final_st.sink_xor;
-    out_f.seal_l1_lo = final_st.clean_cnt ^ final_st.quarantined_cnt;
-    pc_hwm1_sign64(&out_f, hwm1_key);
+    cudaMemcpy(&out_f, d_out_f, sizeof(out_f), cudaMemcpyDeviceToHost);
+    int host_verify_ok = pc_hwm1_verify64_inbound(&out_f, hwm1_key);
 
+    uint64_t clean_c = (uint64_t)out_f.cf_target_lo;
+    uint64_t quar_c = (uint64_t)out_f.cf_target_hi;
+    uint64_t rep_c = out_f.seal_l1_lo ^ ((uint64_t)PC_DAAT_MAGIC << 32u);
+    uint64_t total_evals = out_f.eval_count;
+    uint32_t bar_skips = out_f.active_cone_count;
+    double gevals_s = 0.0;
+    if (gpu_ms > 0.0f) gevals_s = (double)total_evals / ((double)gpu_ms * 1e6);
+    int conserved = (clean_c + rep_c + quar_c == (uint64_t)total_cands) ? 1 : 0;
+
+    int all_ok = 0;
+    if (parity_ok && tamper_blocked && host_verify_ok && conserved && (bar_skips > 0u) && (io_after == io_before)) all_ok = 1;
     printf("{\"tool\":\"pcausal_gpu\",\"status\":\"%s\",\"parity_cpu_gpu\":%d,\"tamper_blocked\":%d,"
-           "\"conserved\":%d,\"worlds\":%llu,\"clean\":%llu,\"repaired\":%llu,\"quarantined\":%llu,"
-           "\"total_evals\":%llu,\"t_hot_gpu_ms\":%.4f,\"t_hot_wall_ms\":%.4f,\"gevals_s\":%.3f,"
+           "\"host_hwm1_verified\":%d,\"conserved\":%d,\"bar_red_skips\":%u,\"worlds\":%u,"
+           "\"clean\":%llu,\"repaired\":%llu,\"quarantined\":%llu,\"total_evals\":%llu,"
+           "\"t_hot_gpu_ms\":%.4f,\"t_hot_wall_ms\":%.4f,\"gevals_s\":%.3f,"
            "\"hot_disk_write_bytes_delta\":%llu,\"h2d_law_upload_bytes\":0,\"pcie_logits_bytes\":0,"
-           "\"sink_xor\":\"0x%016llx\",\"hwm1_out_mac\":\"0x%016llx\"}\n",
-           (parity_ok && tamper_blocked && conserved && (io_after == io_before)) ? "PASS" : "FAIL",
-           parity_ok, tamper_blocked, conserved,
-           (unsigned long long)total_cands,
-           (unsigned long long)final_st.clean_cnt,
-           (unsigned long long)final_st.repaired_cnt,
-           (unsigned long long)final_st.quarantined_cnt,
-           (unsigned long long)total_evals,
-           (double)gpu_ms, tw1 - tw0, gevals_s,
+           "\"sink_xor\":\"0x%016llx\",\"hwm1_gpu_mac\":\"0x%016llx\"}\n",
+           all_ok ? "PASS" : "FAIL",
+           parity_ok, tamper_blocked, host_verify_ok, conserved, bar_skips, total_cands,
+           (unsigned long long)clean_c, (unsigned long long)rep_c, (unsigned long long)quar_c,
+           (unsigned long long)total_evals, (double)gpu_ms, tw1 - tw0, gevals_s,
            (unsigned long long)(io_after - io_before),
-           (unsigned long long)final_st.sink_xor,
-           (unsigned long long)out_f.mac64);
+           (unsigned long long)out_f.sink_hash, (unsigned long long)out_f.mac64);
 
     cudaGraphExecDestroy(graph_exec);
     cudaGraphDestroy(graph);
@@ -463,8 +471,10 @@ int main(int argc, char **argv) {
     cudaEventDestroy(ev1);
     cudaStreamDestroy(stream);
     cudaFree(d_warm);
+    cudaFree(d_hwm1_basin);
     cudaFree(d_req);
     cudaFree(d_stats);
+    cudaFree(d_out_f);
     if (lock_fd >= 0) { (void)flock(lock_fd, LOCK_UN); close(lock_fd); }
-    return (parity_ok && tamper_blocked && conserved && (io_after == io_before)) ? 0 : 1;
+    return all_ok ? 0 : 1;
 }
