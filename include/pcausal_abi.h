@@ -230,21 +230,21 @@ static inline uint64_t pc_siparx_mix(uint64_t acc, uint64_t word, uint64_t key) 
 
 /* ---- Pure glean 0.8.1 Closed-World SCM & N5 Wrappers (ZERO hand-written inverses!) ---- */
 static inline GLEAN_HD uint64_t pc_additive_fwd64(uint64_t u, int64_t lin, int64_t bias) {
-    pcausal_scm w;
+    pcausal_scm w = {0};
     w.val[0] = u;
     pc_scm_additive(&w, lin, bias);
     return w.val[0];
 }
 
 static inline GLEAN_HD uint64_t pc_additive_inv64(uint64_t x, int64_t lin, int64_t bias) {
-    pcausal_scm w;
+    pcausal_scm w = {0};
     w.val[0] = x;
     pc_scm_additive_back(&w, lin, bias);
     return w.val[0];
 }
 
 static inline GLEAN_HD uint64_t pc_feistel_fwd64(uint64_t u, uint64_t ctx) {
-    pcausal_scm w;
+    pcausal_scm w = {0};
     w.f64_l[0] = (uint32_t)(u >> 32u);
     w.f64_r[0] = (uint32_t)(u & 0xFFFFFFFFULL);
     pc_scm_feistel64(&w, (int64_t)(ctx & 0xFFFFFFFFULL), (int64_t)(ctx >> 32u));
@@ -252,7 +252,7 @@ static inline GLEAN_HD uint64_t pc_feistel_fwd64(uint64_t u, uint64_t ctx) {
 }
 
 static inline GLEAN_HD uint64_t pc_feistel_inv64(uint64_t x, uint64_t ctx) {
-    pcausal_scm w;
+    pcausal_scm w = {0};
     w.f64_l[0] = (uint32_t)(x >> 32u);
     w.f64_r[0] = (uint32_t)(x & 0xFFFFFFFFULL);
     pc_scm_feistel64_back(&w, (int64_t)(ctx & 0xFFFFFFFFULL), (int64_t)(ctx >> 32u));
@@ -260,21 +260,21 @@ static inline GLEAN_HD uint64_t pc_feistel_inv64(uint64_t x, uint64_t ctx) {
 }
 
 static inline GLEAN_HD uint64_t pc_affine_odd_fwd64(uint64_t u, uint64_t a_raw, int64_t lin, int64_t bias) {
-    pcausal_scm w;
+    pcausal_scm w = {0};
     w.val[0] = u;
     pc_scm_affine_odd(&w, (int64_t)a_raw, lin, bias);
     return w.val[0];
 }
 
 static inline GLEAN_HD uint64_t pc_affine_odd_inv64(uint64_t x, uint64_t a_raw, int64_t lin, int64_t bias) {
-    pcausal_scm w;
+    pcausal_scm w = {0};
     w.val[0] = x;
     pc_scm_affine_odd_back(&w, (int64_t)a_raw, lin, bias);
     return w.val[0];
 }
 
 static inline GLEAN_HD uint32_t pc_feistel_fwd32(uint32_t u, uint32_t ctx) {
-    pcausal_scm w;
+    pcausal_scm w = {0};
     w.f32_l[0] = (uint16_t)(u >> 16u);
     w.f32_r[0] = (uint16_t)(u & 0xFFFFu);
     pc_scm_feistel32(&w, (int64_t)(ctx & 0xFFFFu), (int64_t)(ctx >> 16u));
@@ -282,7 +282,7 @@ static inline GLEAN_HD uint32_t pc_feistel_fwd32(uint32_t u, uint32_t ctx) {
 }
 
 static inline GLEAN_HD uint32_t pc_feistel_inv32(uint32_t x, uint32_t ctx) {
-    pcausal_scm w;
+    pcausal_scm w = {0};
     w.f32_l[0] = (uint16_t)(x >> 16u);
     w.f32_r[0] = (uint16_t)(x & 0xFFFFu);
     pc_scm_feistel32_back(&w, (int64_t)(ctx & 0xFFFFu), (int64_t)(ctx >> 16u));
@@ -291,7 +291,7 @@ static inline GLEAN_HD uint32_t pc_feistel_inv32(uint32_t x, uint32_t ctx) {
 
 static inline GLEAN_HD void pc_n5_overlay_apply(uint64_t *val, PcIncSeal20 *seal,
                                                 uint64_t delta, uint64_t seal_old, uint64_t seal_new) {
-    pcausal_scm w;
+    pcausal_scm w = {0};
     w.val[0] = *val;
     w.l1_xor[0] = seal->xor_acc;
     w.l1_sum[0] = seal->sum_acc;
@@ -304,7 +304,7 @@ static inline GLEAN_HD void pc_n5_overlay_apply(uint64_t *val, PcIncSeal20 *seal
 
 static inline GLEAN_HD void pc_n5_overlay_rewind(uint64_t *val, PcIncSeal20 *seal,
                                                  uint64_t delta, uint64_t seal_old, uint64_t seal_new) {
-    pcausal_scm w;
+    pcausal_scm w = {0};
     w.val[0] = *val;
     w.l1_xor[0] = seal->xor_acc;
     w.l1_sum[0] = seal->sum_acc;
@@ -373,11 +373,12 @@ static inline int pc_hwm1_verify64_inbound(const PcHwm1Frame64 *f, uint64_t key)
     return pc_ct_eq32(f->magic, PC_HWM1_MAGIC) & pc_ct_eq64(pc_hwm1_mac64(f, key), f->mac64);
 }
 
-/* ---- Branchless Hutter 2x MDL Cutoff Gate (Lean Thm O3) ---- */
+/* ---- Branchless Hutter 2x MDL Cutoff Gate (Lean Thm O3 + Shift-Overflow Guard) ---- */
 static inline int pc_hutter_2x_mdl_accept(uint64_t bits_saved, uint64_t delta_bits) {
     int zero_d = pc_ct_eq64(delta_bits, 0ULL);
     int gt0 = (int)(bits_saved > 0ULL);
-    int gt2d = (int)(bits_saved > (delta_bits << 1u));
+    int no_ovf = pc_ct_eq64(delta_bits >> 63u, 0ULL);
+    int gt2d = no_ovf & (int)(bits_saved > (delta_bits << 1u));
     return (zero_d & gt0) | ((zero_d ^ 1) & gt2d);
 }
 

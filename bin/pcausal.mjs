@@ -120,7 +120,13 @@ async function main() {
   if (cmd === "bench") {
     let ops = 200000;
     for (let i = 1; i < args.length; i++) {
-      if (args[i] === "--ops" && i + 1 < args.length) ops = Number(args[++i]);
+      if (args[i] === "--ops" && i + 1 < args.length) {
+        const parsed = Number(args[++i]);
+        if (!Number.isInteger(parsed) || parsed < 0 || parsed > 0xffffffff) {
+          throw new Error(`Invalid --ops value: ${args[i]}`);
+        }
+        ops = parsed;
+      }
     }
     const t0 = performance.now();
     const sink = BigInt.asUintN(64, ex.pcausal_wasm_bench(ops));
@@ -131,7 +137,7 @@ async function main() {
       wasm_bytes: wasmBytes,
       ops,
       elapsed_ms: Number(dt.toFixed(3)),
-      mops_s: Number((ops / (dt * 1000)).toFixed(3)),
+      mops_s: dt > 0 ? Number((ops / (dt * 1000)).toFixed(3)) : 0,
       vacuum_skips: rep.vacuum_skipped,
       sink: "0x" + sink.toString(16).padStart(16, "0"),
     }));

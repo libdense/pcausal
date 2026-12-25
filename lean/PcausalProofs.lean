@@ -95,6 +95,42 @@ theorem pcausal_sheaf_gluing_h1_obstruction (x0 x1 x2 : Bool) :
     ¬ (x0 = x1 ∧ x1 = x2 ∧ x2 ≠ x0) := by
   cases x0 <;> cases x1 <;> cases x2 <;> decide
 
+/-- [PROVED] Theorem 9: Lower-saturation honest U60 interval pre-image containment for
+    non-invertible clamp mechanisms (NC_NonInvertibleAbduction): when observed x = lo,
+    all admissible pre-images satisfy u <= lo - pa. -/
+theorem pcausal_lossy_clamp_lower_interval_sound (pa u lo hi : Int) (hlt : lo < hi)
+    (hobs : clampInt (pa + u) lo hi = lo) :
+    u ≤ lo - pa := by
+  unfold clampInt at hobs
+  split at hobs
+  · omega
+  · split at hobs <;> omega
+
+/-- [PROVED] Theorem 10: Hutter 2x MDL shift-overflow guard soundness — for any deltaBits >= 2^63
+    and any 64-bit bitsSaved < 2^64, bitsSaved > 2 * deltaBits is always false. -/
+theorem pcausal_hutter_2x_mdl_no_overflow_reject (bitsSaved deltaBits : Nat)
+    (hhi : deltaBits ≥ 2 ^ 63) (hb : bitsSaved < 2 ^ 64) :
+    hutter2xAccept bitsSaved deltaBits = false := by
+  unfold hutter2xAccept
+  have hne : deltaBits ≠ 0 := by omega
+  have hlt : ¬ (bitsSaved > 2 * deltaBits) := by omega
+  simp [hne, hlt]
+
+/-- [PROVED] Theorem 11: Odd-affine boundary multipliers (1 and UINT64_MAX = -1 mod 2^64)
+    are exact self-inverse involutions over UInt64. -/
+theorem pcausal_odd_affine_unit_involution (u : UInt64) :
+    u * 1 = u ∧ (u * 0xFFFFFFFFFFFFFFFF) * 0xFFFFFFFFFFFFFFFF = u := by
+  constructor
+  · apply UInt64.eq_of_toBitVec_eq; simp
+  · apply UInt64.eq_of_toBitVec_eq
+    have hmul : ((u * 0xFFFFFFFFFFFFFFFF) * 0xFFFFFFFFFFFFFFFF).toBitVec =
+                u.toBitVec * (0xFFFFFFFFFFFFFFFF#64 * 0xFFFFFFFFFFFFFFFF#64) := by
+      simp [BitVec.mul_assoc]
+    rw [hmul]
+    have h1 : (0xFFFFFFFFFFFFFFFF#64 * 0xFFFFFFFFFFFFFFFF#64) = 1#64 := by decide
+    rw [h1]
+    simp
+
 #print axioms pcausal_additive_abduction_involution
 #print axioms pcausal_feistel_bijection_involution
 #print axioms pcausal_n3a_cone_skip_sound
@@ -104,5 +140,8 @@ theorem pcausal_sheaf_gluing_h1_obstruction (x0 x1 x2 : Bool) :
 #print axioms pcausal_hutter_2x_mdl_rejects_dummy
 #print axioms pcausal_log_volume_conservation
 #print axioms pcausal_sheaf_gluing_h1_obstruction
+#print axioms pcausal_lossy_clamp_lower_interval_sound
+#print axioms pcausal_hutter_2x_mdl_no_overflow_reject
+#print axioms pcausal_odd_affine_unit_involution
 
 end PcausalProofs

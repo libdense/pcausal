@@ -50,7 +50,9 @@ __host__ __device__ static inline uint64_t pcg_hwm1_mac32(const PcHwm1Frame32 *f
 }
 
 __host__ __device__ static inline int pcg_verify32_inbound(const PcHwm1Frame32 *f, uint64_t key) {
-    return pcg_ct_eq32(f->magic, PC_HWM1_MAGIC) & pcg_ct_eq64(pcg_hwm1_mac32(f, key), f->mac64);
+    return pcg_ct_eq32(f->magic, PC_HWM1_MAGIC) &
+           pcg_ct_eq32((uint32_t)f->opcode, PC_OP_GPU_SWARM_TILE) &
+           pcg_ct_eq64(pcg_hwm1_mac32(f, key), f->mac64);
 }
 
 __host__ __device__ static inline uint64_t pcg_hwm1_mac64(const PcHwm1Frame64 *f, uint64_t key) {

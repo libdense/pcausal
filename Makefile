@@ -1,4 +1,4 @@
-GLEAN    ?= /home/meganerd/colony-workflows/glean/.build/toolchain/bin/glean
+GLEAN    ?= $(HOME)/colony-workflows/glean/.build/toolchain/bin/glean
 CC       ?= gcc
 CLANG    ?= clang
 WASM_CC  ?= clang
