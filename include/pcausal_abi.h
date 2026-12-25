@@ -11,6 +11,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#include "../build/pcausal_scm.inc"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -226,46 +228,91 @@ static inline uint64_t pc_siparx_mix(uint64_t acc, uint64_t word, uint64_t key) 
     return v0 ^ v1;
 }
 
-static inline uint64_t pc_inv_odd_u64(uint64_t a) {
-    uint64_t x = a;
-    x *= 2ULL - a * x;
-    x *= 2ULL - a * x;
-    x *= 2ULL - a * x;
-    x *= 2ULL - a * x;
-    x *= 2ULL - a * x;
-    x *= 2ULL - a * x;
-    return x;
+/* ---- Pure glean 0.8.1 Closed-World SCM & N5 Wrappers (ZERO hand-written inverses!) ---- */
+static inline GLEAN_HD uint64_t pc_additive_fwd64(uint64_t u, int64_t lin, int64_t bias) {
+    pcausal_scm w;
+    w.val[0] = u;
+    pc_scm_additive(&w, lin, bias);
+    return w.val[0];
 }
 
-static inline uint32_t pc_feistel_round_f(uint32_t r, uint32_t k) {
-    uint32_t z = (r ^ k) * 0x9E3779B1u;
-    z ^= (z >> 15u);
-    z *= 0x85EBCA77u;
-    return z ^ (z >> 13u);
+static inline GLEAN_HD uint64_t pc_additive_inv64(uint64_t x, int64_t lin, int64_t bias) {
+    pcausal_scm w;
+    w.val[0] = x;
+    pc_scm_additive_back(&w, lin, bias);
+    return w.val[0];
 }
 
-static inline uint64_t pc_feistel_fwd64(uint64_t u, uint64_t ctx) {
-    uint32_t l = (uint32_t)(u >> 32u);
-    uint32_t r = (uint32_t)(u & 0xFFFFFFFFULL);
-    uint32_t k0 = (uint32_t)(ctx & 0xFFFFFFFFULL);
-    uint32_t k1 = (uint32_t)(ctx >> 32u);
-    uint32_t l1 = r;
-    uint32_t r1 = l ^ pc_feistel_round_f(r, k0);
-    uint32_t l2 = r1;
-    uint32_t r2 = l1 ^ pc_feistel_round_f(r1, k1);
-    return ((uint64_t)l2 << 32u) | (uint64_t)r2;
+static inline GLEAN_HD uint64_t pc_feistel_fwd64(uint64_t u, uint64_t ctx) {
+    pcausal_scm w;
+    w.f64_l[0] = (uint32_t)(u >> 32u);
+    w.f64_r[0] = (uint32_t)(u & 0xFFFFFFFFULL);
+    pc_scm_feistel64(&w, (int64_t)(ctx & 0xFFFFFFFFULL), (int64_t)(ctx >> 32u));
+    return ((uint64_t)w.f64_l[0] << 32u) | (uint64_t)w.f64_r[0];
 }
 
-static inline uint64_t pc_feistel_inv64(uint64_t x, uint64_t ctx) {
-    uint32_t l2 = (uint32_t)(x >> 32u);
-    uint32_t r2 = (uint32_t)(x & 0xFFFFFFFFULL);
-    uint32_t k0 = (uint32_t)(ctx & 0xFFFFFFFFULL);
-    uint32_t k1 = (uint32_t)(ctx >> 32u);
-    uint32_t r1 = l2;
-    uint32_t l1 = r2 ^ pc_feistel_round_f(r1, k1);
-    uint32_t r0 = l1;
-    uint32_t l0 = r1 ^ pc_feistel_round_f(r0, k0);
-    return ((uint64_t)l0 << 32u) | (uint64_t)r0;
+static inline GLEAN_HD uint64_t pc_feistel_inv64(uint64_t x, uint64_t ctx) {
+    pcausal_scm w;
+    w.f64_l[0] = (uint32_t)(x >> 32u);
+    w.f64_r[0] = (uint32_t)(x & 0xFFFFFFFFULL);
+    pc_scm_feistel64_back(&w, (int64_t)(ctx & 0xFFFFFFFFULL), (int64_t)(ctx >> 32u));
+    return ((uint64_t)w.f64_l[0] << 32u) | (uint64_t)w.f64_r[0];
+}
+
+static inline GLEAN_HD uint64_t pc_affine_odd_fwd64(uint64_t u, uint64_t a_raw, int64_t lin, int64_t bias) {
+    pcausal_scm w;
+    w.val[0] = u;
+    pc_scm_affine_odd(&w, (int64_t)a_raw, lin, bias);
+    return w.val[0];
+}
+
+static inline GLEAN_HD uint64_t pc_affine_odd_inv64(uint64_t x, uint64_t a_raw, int64_t lin, int64_t bias) {
+    pcausal_scm w;
+    w.val[0] = x;
+    pc_scm_affine_odd_back(&w, (int64_t)a_raw, lin, bias);
+    return w.val[0];
+}
+
+static inline GLEAN_HD uint32_t pc_feistel_fwd32(uint32_t u, uint32_t ctx) {
+    pcausal_scm w;
+    w.f32_l[0] = (uint16_t)(u >> 16u);
+    w.f32_r[0] = (uint16_t)(u & 0xFFFFu);
+    pc_scm_feistel32(&w, (int64_t)(ctx & 0xFFFFu), (int64_t)(ctx >> 16u));
+    return ((uint32_t)w.f32_l[0] << 16u) | (uint32_t)w.f32_r[0];
+}
+
+static inline GLEAN_HD uint32_t pc_feistel_inv32(uint32_t x, uint32_t ctx) {
+    pcausal_scm w;
+    w.f32_l[0] = (uint16_t)(x >> 16u);
+    w.f32_r[0] = (uint16_t)(x & 0xFFFFu);
+    pc_scm_feistel32_back(&w, (int64_t)(ctx & 0xFFFFu), (int64_t)(ctx >> 16u));
+    return ((uint32_t)w.f32_l[0] << 16u) | (uint32_t)w.f32_r[0];
+}
+
+static inline GLEAN_HD void pc_n5_overlay_apply(uint64_t *val, PcIncSeal20 *seal,
+                                                uint64_t delta, uint64_t seal_old, uint64_t seal_new) {
+    pcausal_scm w;
+    w.val[0] = *val;
+    w.l1_xor[0] = seal->xor_acc;
+    w.l1_sum[0] = seal->sum_acc;
+    pc_n5_overlay_step(&w, (int64_t)delta, (int64_t)seal_old, (int64_t)seal_new);
+    *val = w.val[0];
+    seal->xor_acc = w.l1_xor[0];
+    seal->sum_acc = w.l1_sum[0];
+    seal->change_count++;
+}
+
+static inline GLEAN_HD void pc_n5_overlay_rewind(uint64_t *val, PcIncSeal20 *seal,
+                                                 uint64_t delta, uint64_t seal_old, uint64_t seal_new) {
+    pcausal_scm w;
+    w.val[0] = *val;
+    w.l1_xor[0] = seal->xor_acc;
+    w.l1_sum[0] = seal->sum_acc;
+    pc_n5_overlay_step_back(&w, (int64_t)delta, (int64_t)seal_old, (int64_t)seal_new);
+    *val = w.val[0];
+    seal->xor_acc = w.l1_xor[0];
+    seal->sum_acc = w.l1_sum[0];
+    seal->change_count++;
 }
 
 /* ---- Pass-H 26-bit Standalone Integrity Tag (128/128 tamper catch, CT branchless) ---- */

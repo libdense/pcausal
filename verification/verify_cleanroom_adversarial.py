@@ -144,6 +144,27 @@ def main():
         fail(f"Lean gate failed: {out_l}\n{err_l}")
     results["lean_theorems_verified"] = len(re.findall(r"^'PcausalProofs\.", out_l, re.M))
 
+    # 9. Pure-glean 0.8.1 closed-world seal + -DGLEAN_TRUE 0-wrong runtime proof check
+    seal_path = ROOT / "receipts" / "seal_pcausal_scm.json"
+    if not seal_path.is_file():
+        fail("missing receipts/seal_pcausal_scm.json")
+    seal_obj = json.loads(seal_path.read_text())
+    if seal_obj.get("closed") is not True or seal_obj.get("foreign") != []:
+        fail(f"glean seal not closed: {seal_obj}")
+    with tempfile.TemporaryDirectory(prefix="pcausal_gt_") as td_gt:
+        gt_bin = Path(td_gt) / "pcausal_gt"
+        rc_gt_b, _, err_gt_b = run_cmd([
+            "gcc", "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+            "-Wno-sign-compare", "-ffp-contract=off", "-DGLEAN_TRUE", "-DPCAUSAL_NATIVE_MAIN",
+            str(ROOT / "src/pcausal_core.c"), "-o", str(gt_bin),
+        ])
+        if rc_gt_b != 0:
+            fail(f"GLEAN_TRUE build failed: {err_gt_b}")
+        rc_gt, out_gt, err_gt = run_cmd([str(gt_bin), "verify"])
+        if rc_gt != 0 or "0 of them were wrong" not in err_gt:
+            fail(f"GLEAN_TRUE runtime check failed: rc={rc_gt} err={err_gt}")
+        results["glean_closed_world"] = {"world": seal_obj["world"], "closed": True, "foreign": [], "glean_true": err_gt.strip()}
+
     print(json.dumps({"status": "PASS", "tool": "pcausal", **results}, indent=2))
 
 

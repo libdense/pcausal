@@ -1,6 +1,7 @@
 bin/pcausal
 bin/pcausal_gpu
 bin/pcausal_asan
+build/
 *.tmp
 __pycache__/
 *.pyc

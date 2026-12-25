@@ -70,26 +70,13 @@ __host__ __device__ static inline void pcg_hwm1_sign64(PcHwm1Frame64 *f, uint64_
     f->mac64 = pcg_hwm1_mac64(f, key);
 }
 
-/* Compact 32-bit balanced 2-round Feistel (16b+16b -> <= 40 regs = 100% sm_86 occupancy!) */
-__host__ __device__ static inline uint16_t pcg_feistel_f16(uint16_t r, uint16_t k) {
-    uint32_t z = ((uint32_t)(r ^ k) * 0x9E37u) + 0x517Cu;
-    return (uint16_t)((z ^ (z >> 7u)) & 0xFFFFu);
-}
-
+/* Compact 32-bit balanced 2-round Feistel via closed glean 0.8.1 world (ZERO hand-written inverse!) */
 __host__ __device__ static inline uint32_t pcg_feistel_fwd32(uint32_t u, uint32_t ctx) {
-    uint16_t l = (uint16_t)(u >> 16u), r = (uint16_t)(u & 0xFFFFu);
-    uint16_t k0 = (uint16_t)(ctx & 0xFFFFu), k1 = (uint16_t)(ctx >> 16u);
-    uint16_t l1 = r, r1 = l ^ pcg_feistel_f16(r, k0);
-    uint16_t l2 = r1, r2 = l1 ^ pcg_feistel_f16(r1, k1);
-    return ((uint32_t)l2 << 16u) | (uint32_t)r2;
+    return pc_feistel_fwd32(u, ctx);
 }
 
 __host__ __device__ static inline uint32_t pcg_feistel_inv32(uint32_t x, uint32_t ctx) {
-    uint16_t l2 = (uint16_t)(x >> 16u), r2 = (uint16_t)(x & 0xFFFFu);
-    uint16_t k0 = (uint16_t)(ctx & 0xFFFFu), k1 = (uint16_t)(ctx >> 16u);
-    uint16_t r1 = l2, l1 = r2 ^ pcg_feistel_f16(r1, k1);
-    uint16_t r0 = l1, l0 = r1 ^ pcg_feistel_f16(r0, k0);
-    return ((uint32_t)l0 << 16u) | (uint32_t)r0;
+    return pc_feistel_inv32(x, ctx);
 }
 
 __host__ __device__ static inline uint32_t pcg_ctz32(uint32_t x) {

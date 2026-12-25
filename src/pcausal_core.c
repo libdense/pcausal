@@ -144,7 +144,7 @@ static void pc_eval_node_fwd(const PcNode16 *n, const int64_t *in_lo, const int6
     pc_parent_lin_interval(n, in_lo, in_hi, &lin_lo, &lin_hi);
     if (n->mech_op == PC_MECH_ADDITIVE) {
         if (lin_lo == lin_hi && u_lo == u_hi) {
-            int64_t v = (int64_t)((uint64_t)lin_lo + (uint64_t)(int64_t)n->param_hi + (uint64_t)u_lo);
+            int64_t v = (int64_t)pc_additive_fwd64((uint64_t)u_lo, lin_lo, (int64_t)n->param_hi);
             *out_lo = v;
             *out_hi = v;
         } else {
@@ -158,7 +158,7 @@ static void pc_eval_node_fwd(const PcNode16 *n, const int64_t *in_lo, const int6
         *out_hi = v;
     } else if (n->mech_op == PC_MECH_AFFINE_ODD) {
         uint64_t a = (uint64_t)(uint16_t)(n->param_lo | 1);
-        uint64_t x = a * (uint64_t)u_lo + (uint64_t)lin_lo + (uint64_t)(int64_t)n->param_hi;
+        uint64_t x = pc_affine_odd_fwd64((uint64_t)u_lo, a, lin_lo, (int64_t)n->param_hi);
         *out_lo = (int64_t)x;
         *out_hi = (int64_t)x;
     } else {
@@ -192,7 +192,7 @@ int pcausal_abduct_hwm1(PcCavity16K *cav, const int64_t *obs, const PcHwm1Frame3
         int64_t lin = pc_parent_lin_u64(n, cav->n4_obs);
         uint8_t ns = cav->hwm1_node_state[i];
         if (n->mech_op == PC_MECH_ADDITIVE) {
-            int64_t u = (int64_t)((uint64_t)obs[i] - (uint64_t)lin - (uint64_t)(int64_t)n->param_hi);
+            int64_t u = (int64_t)pc_additive_inv64((uint64_t)obs[i], lin, (int64_t)n->param_hi);
             cav->u_abduct_lo[i] = u;
             cav->u_abduct_hi[i] = u;
         } else if (n->mech_op == PC_MECH_FEISTEL_BIJ) {
@@ -202,9 +202,7 @@ int pcausal_abduct_hwm1(PcCavity16K *cav, const int64_t *obs, const PcHwm1Frame3
             cav->u_abduct_hi[i] = u;
         } else if (n->mech_op == PC_MECH_AFFINE_ODD) {
             uint64_t a = (uint64_t)(uint16_t)(n->param_lo | 1);
-            uint64_t inv_a = pc_inv_odd_u64(a);
-            uint64_t rhs = (uint64_t)obs[i] - (uint64_t)lin - (uint64_t)(int64_t)n->param_hi;
-            int64_t u = (int64_t)(inv_a * rhs);
+            int64_t u = (int64_t)pc_affine_odd_inv64((uint64_t)obs[i], a, lin, (int64_t)n->param_hi);
             cav->u_abduct_lo[i] = u;
             cav->u_abduct_hi[i] = u;
         } else {
@@ -294,8 +292,10 @@ int pcausal_do_hwm1(PcCavity16K *cav, uint8_t query_node, const PcHwm1Frame32 *r
     uint32_t skipped = pc_popcnt64(skipped_mask);
     cav->vacuum_skips += skipped;
 
-    cav->cf_lo[x] = req->do_value;
-    cav->cf_hi[x] = req->do_value;
+    uint64_t val_x = old_x;
+    pc_n5_overlay_apply(&val_x, &cav->l1_seal, old_x ^ new_x, old_x, new_x);
+    cav->cf_lo[x] = (int64_t)val_x;
+    cav->cf_hi[x] = (int64_t)val_x;
     cav->hwm1_node_state[x] = pc_hwm1_state_pack(PC_N3A_DO_INTERVENED, 4u, pc_hwm1_state_flux(cav->hwm1_node_state[x]));
 
     uint64_t rem = cone;
@@ -325,7 +325,6 @@ int pcausal_do_hwm1(PcCavity16K *cav, uint8_t query_node, const PcHwm1Frame32 *r
     br->cone_mask = cone;
     cav->branch_count++;
 
-    pc_l1_seal_apply(&cav->l1_seal, old_x, new_x);
     cav->epoch++;
 
     uint64_t sink = pc_siparx_mix((uint64_t)cav->cf_lo[query_node],
@@ -377,9 +376,11 @@ int pcausal_rewind_n5_hwm1(PcCavity16K *cav, const PcHwm1Frame32 *req, PcHwm1Fra
         PcN5Undo16 u = cav->n5_undo[--cav->n5_top];
         uint32_t x = u.node_idx;
         uint64_t cur = (uint64_t)cav->cf_lo[x];
-        uint64_t prev = cur ^ u.xor_val_delta;
-        cav->cf_lo[x] = (int64_t)prev;
-        cav->cf_hi[x] = (int64_t)prev;
+        uint64_t prev_exp = cur ^ u.xor_val_delta;
+        uint64_t val_x = cur;
+        pc_n5_overlay_rewind(&val_x, &cav->l1_seal, u.xor_val_delta, prev_exp, cur);
+        cav->cf_lo[x] = (int64_t)val_x;
+        cav->cf_hi[x] = (int64_t)val_x;
         cav->hwm1_node_state[x] = pc_hwm1_state_pack(u.prev_n3a, 0u, pc_hwm1_state_flux(cav->hwm1_node_state[x]));
         uint64_t rem = cav->desc_mask[x];
         while (rem) {
@@ -388,7 +389,6 @@ int pcausal_rewind_n5_hwm1(PcCavity16K *cav, const PcHwm1Frame32 *req, PcHwm1Fra
             cav->cf_lo[i] = cav->n4_obs[i];
             cav->cf_hi[i] = cav->n4_obs[i];
         }
-        pc_l1_seal_apply(&cav->l1_seal, cur, prev);
         cav->last_solved_seal = 0ULL;
         done++;
     }
