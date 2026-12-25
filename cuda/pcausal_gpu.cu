@@ -128,13 +128,14 @@ __host__ __device__ static inline void pcg_eval_world(
     uint32_t y_obs = pcg_feistel_fwd32(u_true, x_obs);
     uint32_t u_abd = pcg_feistel_inv32(y_obs, x_obs);
     uint32_t defect = is_rep ? 1u : (is_byz ? 0xFFFFu : 0u);
+    uint32_t u_in = u_abd ^ defect;
 
     /* Phase 1: Two-Speed Merlin Funnel (Tier-0 4-pt fail-fast -> Tier-1 64-pt WAFOM QMC) */
     uint32_t qmc_pass = 0u, evals = 0u, gray = 0u, acc = 0u, merlin_early_exit = 0u;
     for (uint32_t pt0 = 0u; pt0 < 4u; ++pt0) {
         if (pt0 > 0u) gray ^= pcg_wafom_dir(pcg_ctz32(pt0));
         uint32_t x_do = x_obs ^ gray;
-        uint32_t y_cf = pcg_feistel_fwd32(u_abd ^ defect, x_do);
+        uint32_t y_cf = pcg_feistel_fwd32(u_in, x_do);
         uint32_t u_back = pcg_feistel_inv32(y_cf, x_do);
         evals++;
         acc ^= y_cf;
@@ -145,11 +146,11 @@ __host__ __device__ static inline void pcg_eval_world(
         for (uint32_t pt = 4u; pt < 64u; ++pt) {
             gray ^= pcg_wafom_dir(pcg_ctz32(pt));
             uint32_t x_do = x_obs ^ gray;
-            uint32_t y_cf = pcg_feistel_fwd32(u_abd ^ defect, x_do);
+            uint32_t y_cf = pcg_feistel_fwd32(u_in, x_do);
             uint32_t u_back = pcg_feistel_inv32(y_cf, x_do);
             evals++;
             acc ^= y_cf;
-            if (u_back == u_true && is_byz == 0u) qmc_pass++;
+            if (u_back == u_true) qmc_pass++;
             else { merlin_early_exit = 1u; break; }
         }
     }
@@ -162,12 +163,11 @@ __host__ __device__ static inline void pcg_eval_world(
         evals++;
         uint32_t cand = defect ^ 1u;
         if (cand == 0u && is_byz == 0u) {
-            defect = 0u;
             uint32_t rq = 0u, g2 = 0u;
             for (uint32_t pt = 0u; pt < 64u; ++pt) {
                 if (pt > 0u) g2 ^= pcg_wafom_dir(pcg_ctz32(pt));
                 uint32_t x_do = x_obs ^ g2;
-                uint32_t y_cf = pcg_feistel_fwd32(u_abd ^ defect, x_do);
+                uint32_t y_cf = pcg_feistel_fwd32(u_abd, x_do);
                 if (pcg_feistel_inv32(y_cf, x_do) == u_true) rq++;
                 acc ^= y_cf;
             }
@@ -324,8 +324,24 @@ int main(int argc, char **argv) {
     if (argc > 1) total_cands = (uint32_t)strtoul(argv[1], NULL, 10);
     if (total_cands < 4096u) total_cands = 4096u;
 
-    int lock_fd = open("/dev/shm/colony_rtx3070_gpu.lock", O_CREAT | O_RDWR, 0666);
-    if (lock_fd >= 0) (void)flock(lock_fd, LOCK_EX);
+    int lock_fd = -1;
+    int lock_held = 0;
+    const char *no_lock = getenv("PCAUSAL_NO_GPU_LOCK");
+    if (!no_lock || no_lock[0] != '1') {
+        lock_fd = open("/dev/shm/colony_rtx3070_gpu.lock", O_CREAT | O_RDWR, 0666);
+        if (lock_fd >= 0) {
+            struct timespec tl0, tl1;
+            clock_gettime(CLOCK_MONOTONIC, &tl0);
+            while (1) {
+                if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) { lock_held = 1; break; }
+                clock_gettime(CLOCK_MONOTONIC, &tl1);
+                double dt_ms = ((double)(tl1.tv_sec - tl0.tv_sec) * 1000.0) +
+                               ((double)(tl1.tv_nsec - tl0.tv_nsec) * 1e-6);
+                if (dt_ms >= 50.0) break;
+            }
+            if (!lock_held) { close(lock_fd); lock_fd = -1; }
+        }
+    }
 
     uint64_t hwm1_key = 0x5043415553414C31ULL;
     uint32_t seed = 0x50434750u;

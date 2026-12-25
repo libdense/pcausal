@@ -50,15 +50,14 @@ law pc_scm_feistel64(k0, k1) of pcausal_scm {
   f64_l[0] <-> f64_r[0]
 }
 
-/-- Forward odd-affine SCM bijection (`_back` = exact Newton-inverse abduction, lent wire verified by -DGLEAN_TRUE). -/
+/-- Forward odd-affine SCM bijection (`_back` = exact 4-step Warren-Newton inverse abduction, lent wire verified by -DGLEAN_TRUE). -/
 law pc_scm_affine_odd(a_raw, lin, bias) of pcausal_scm {
   let a  = a_raw | 1
-  let x1 = mull(a,  subl(2, mull(a, a)))
+  let x0 = addl(a, shll(a, 1)) ^ 2
+  let x1 = mull(x0, subl(2, mull(a, x0)))
   let x2 = mull(x1, subl(2, mull(a, x1)))
   let x3 = mull(x2, subl(2, mull(a, x2)))
-  let x4 = mull(x3, subl(2, mull(a, x3)))
-  let x5 = mull(x4, subl(2, mull(a, x4)))
-  let inv_a = mull(x5, subl(2, mull(a, x5)))
+  let inv_a = mull(x3, subl(2, mull(a, x3)))
   borrow tmp[1] {
     tmp[0] ^= mull(a, val[0])
     val[0] ^= mull(inv_a, tmp[0])

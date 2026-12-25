@@ -131,6 +131,14 @@ theorem pcausal_odd_affine_unit_involution (u : UInt64) :
     rw [h1]
     simp
 
+/-- Theorem 13 (Campaign 3 Superopt): Warren's 5-bit shift-add seed `x0 = (a + (a <<< 1)) ^^^ 2`
+    is an exact multiplicative inverse of every odd residue mod 32, so 4 Newton-Raphson steps
+    (5 -> 10 -> 20 -> 40 -> 80 >= 64 bits) compute the exact 64-bit inverse in 8 muls (down from 12). -/
+theorem pcausal_warren_seed5_odd_inv_mod32 (a : BitVec 5) :
+    ((a ||| 1#5) * (((a ||| 1#5) + ((a ||| 1#5) <<< 1)) ^^^ 2#5)) = 1#5 := by
+  revert a
+  decide
+
 #print axioms pcausal_additive_abduction_involution
 #print axioms pcausal_feistel_bijection_involution
 #print axioms pcausal_n3a_cone_skip_sound
@@ -143,5 +151,6 @@ theorem pcausal_odd_affine_unit_involution (u : UInt64) :
 #print axioms pcausal_lossy_clamp_lower_interval_sound
 #print axioms pcausal_hutter_2x_mdl_no_overflow_reject
 #print axioms pcausal_odd_affine_unit_involution
+#print axioms pcausal_warren_seed5_odd_inv_mod32
 
 end PcausalProofs

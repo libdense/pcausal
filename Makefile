@@ -7,7 +7,7 @@ NVCC_CC  ?= clang-14
 LEAN     ?= lean
 
 CFLAGS   := -O3 -std=c11 -Wall -Wextra -Werror -Wno-unused-function -ffp-contract=off
-WFLAGS   := --target=wasm32 -Oz -msimd128 -mbulk-memory -fno-builtin -nostdlib -fvisibility=hidden -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Wl,--strip-all
+WFLAGS   := --target=wasm32 -O3 -msimd128 -mbulk-memory -fno-builtin -nostdlib -fvisibility=hidden -ffp-contract=off -Wall -Wextra -Werror -Wno-unused-function -Wl,--strip-all
 LAW_INC  := build/pcausal_scm.inc
 LAW_SEAL := receipts/seal_pcausal_scm.json
 

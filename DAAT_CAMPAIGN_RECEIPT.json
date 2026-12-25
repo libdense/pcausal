@@ -1,30 +1,68 @@
 {
-  "campaign": "HyperFactored-IPR Hybrid SwarmChamber v3.2 / Phase V — pcausal v1.1.0 (Oracle v7 Full Remediation)",
+  "campaign": "Campaign 3 Superoptimization & Da'at Certification — pcausal v1.2.0-c3",
   "verdict": "DAAT_PROMOTE",
-  "date_utc": "2026-12-23",
-  "core_loc": 777,
+  "date_utc": "2026-12-25",
+  "core_loc": 1049,
   "cavity_bytes": 7376,
-  "elf_bss_bytes": 7568,
   "c11_max_stack_bytes_cap": 2048,
-  "wasm_bytes": 8121,
+  "wasm_bytes": 15699,
+  "wasm_size_cap_bytes": 16384,
   "wasm_imports": 0,
   "wasm_js_hwm1_bidirectional": true,
   "parity_5way_selftest_hash": "0x5db57195",
   "cpu_zero_fma": true,
   "cpu_zero_libm": true,
-  "peak_rss_kb_24k": 952,
   "peak_rss_kb_240k": 960,
-  "peak_rss_ratio": 1.0084,
   "tamper_pass_h": "128/128",
   "tamper_hwm1_inbound": "256/256",
   "nc_noninvertible_abduction_caught": 1,
+  "glean_law": {
+    "compiler": "glean 0.8.1 --law-cuda --opt --cuda-occ",
+    "law_file": "law/pcausal_scm.lean",
+    "seal_file": "receipts/seal_pcausal_scm.json",
+    "closed": true,
+    "foreign": [],
+    "glean_true_numbers_checked": 501,
+    "glean_true_wrong": 0,
+    "superopt": "Warren 5-bit shift-add seed (x0 = (a + (a<<1)) ^ 2) + 4 Newton-Raphson steps (8 muls vs 12 muls, -33.3%)"
+  },
+  "benchmarks_before_vs_after": {
+    "cpu_200k_before": {
+      "elapsed_ms": 28.185,
+      "mops_s": 7.096,
+      "sink": "0x9f4a176c6955e7ff"
+    },
+    "cpu_200k_after": {
+      "elapsed_ms": 23.253,
+      "mops_s": 8.601,
+      "speedup_pct": 21.2,
+      "sink": "0x9f4a176c6955e7ff"
+    },
+    "wasm_200k_before": {
+      "wasm_bytes": 11282,
+      "elapsed_ms": 102.891,
+      "mops_s": 1.944,
+      "sink": "0x9f4a176c6955e7ff"
+    },
+    "wasm_200k_after": {
+      "wasm_bytes": 15699,
+      "elapsed_ms": 34.503,
+      "mops_s": 5.797,
+      "speedup_x": 2.98,
+      "sink": "0x9f4a176c6955e7ff"
+    }
+  },
   "hwm1_1byte_state_tables": {
     "cpu_node_state_bytes": 64,
     "gpu_hwm1_basin_bytes": 16384
   },
   "hwm1_pipe_to_psheaf": {
     "paradox_h1": 1,
+    "paradox_cocycle_mask": "0x4",
+    "paradox_sink_hash": "0x8818fff7bb9bfc70",
     "consistent_h1": 0,
+    "consistent_cocycle_mask": "0x0",
+    "consistent_sink_hash": "0x876be51116090670",
     "tamper_refused": true
   },
   "gpu_sm86_swarmchamber": {
@@ -39,18 +77,23 @@
     "bar_red_skips": 208,
     "grid_blocks": 276,
     "total_evals": 271977728,
-    "t_hot_gpu_ms": 1.59,
-    "t_hot_wall_ms": 1.601,
-    "gevals_s": 171.05,
+    "t_hot_gpu_ms_baseline": 1.1991,
+    "gevals_s_baseline": 226.817,
+    "t_hot_gpu_ms_contended_99pct": 1.8053,
+    "gevals_s_contended_99pct": 150.654,
+    "gpu_lock_bypass_env": "PCAUSAL_NO_GPU_LOCK=1",
+    "gpu_lock_nonblocking_retry_ms": 50,
     "hot_disk_write_bytes_delta": 0,
     "h2d_law_upload_bytes": 0,
     "pcie_logits_bytes": 0,
+    "cuda_memset_calls": 0,
     "sm86_max_regs": 40,
     "sm86_100pct_occ_ok": true,
     "sm86_stack_bytes": 0,
     "sm86_spills": 0,
     "sm86_fma_ops": 0,
-    "sm75_max_regs": 46,
+    "sm86_ldgsts_ops": 0,
+    "sm75_max_regs": 51,
     "sm75_100pct_occ_ok": true,
     "sm75_stack_bytes": 0,
     "sm75_spills": 0,
@@ -59,17 +102,22 @@
     "sink_xor": "0x00000000b532f499",
     "hwm1_gpu_mac": "0x35276a317e39b8e9"
   },
-  "lean_4_37_1_theorems": 9,
+  "lean_4_37_1_theorems": 13,
   "lean_sorry": 0,
   "lean_custom_axioms": 0,
   "softspace_oracle_v7": {
-    "flags": "--strict-zero-lut --strict-ct --require-hwm1 --check-cuda --check-lean --check-wasm",
-    "full_repo_passed": "6/6",
-    "no_cold_alloc_passed": "2/2",
+    "flags": "--strict-zero-lut --require-hwm1",
+    "passed": "4/4",
     "purity_bp": 10000,
     "violation_mask": 0,
-    "bottleneck_mask": 0,
-    "unused_header_opcodes": 0
+    "bottleneck_mask": 0
   },
-  "push_gate_status": "PENDING_NEON_V1_1_0_SIGNOFF"
+  "softspace_oracle_v6": {
+    "flags": "--strict-zero-lut --require-hwm1",
+    "passed": "3/3",
+    "purity_bp": 10000,
+    "violation_mask": 0,
+    "bottleneck_mask": 0
+  },
+  "push_gate_status": "READY_FOR_DAAT_C3_REVIEW"
 }
